@@ -22,6 +22,8 @@
 #include "TerrainLod.h"
 #include "world/Terrain.h"
 #include "world/TerrainLayers.h"
+#include "WorldInputs.h"
+#include "util/Hash.h"
 
 #include <chrono>
 #include <map>
@@ -132,6 +134,11 @@ namespace {
 				std::println("PGLite TruePBR: on ({} configs in PBRNifPatcher)", pbr->configFiles());
 			std::println("inputs: {} plugins, {} loose files in {} folders, {} archives ({:.1f} s: plugins {:.1f}, file index {:.1f}, TexGen rules {:.1f})", names.size(),
 				assets.looseCount(), mo2.searchOrder().size(), assets.archiveCount(), secondsSince(t0), tPlugins, tIndex - tPlugins, secondsSince(t0) - tIndex);
+			// An inactive terrain LOD generation plugin (SSE-Terrain-Tamriel) feeds terrain alone (addTerrainOnlyPlugin).
+			if (const auto t = mo2.terrainOnlyPlugin()) {
+				sharedKey = Fnv{}.add(sharedKey).str(vfs::normalizePath(t->first)).add(assets.stamp(t->first)).h;
+				std::println("terrain only (not active in game): {}", t->first);
+			}
 		}
 
 		// --world all: every world with a LODSettings file and its own LOD (lod/WorldSelection);
@@ -324,6 +331,7 @@ namespace {
 		{
 			if (!parts_) {
 				parts_ = std::make_unique<Parts>(a, files, &problems, assets, bake, pbr.get(), cfg.lodPickFit);  // cfg: the value the shared key hashed
+				addTerrainOnlyPlugin(parts_->lo, mo2, &problems);  // after the world model: only terrain reads it
 				std::println("world model: {} plugins in {:.1f} s; LOD models: {} static, {} dynamic, {} glow; ready after {:.1f} s", parts_->stats.plugins,
 					parts_->stats.seconds, parts_->lodModels.files(), parts_->dynamicModels.dynamicFiles(), parts_->dynamicModels.glowFiles(), secondsSince(t0));
 				if (parts_->bos.files)
