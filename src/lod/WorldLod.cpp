@@ -1,5 +1,6 @@
 #include "WorldLod.h"
 #include "BosSwaps.h"
+#include "Seasons.h"
 #include "util/Time.h"
 #include "util/Parallel.h"
 #include "util/Files.h"
@@ -193,9 +194,9 @@ namespace {
 	}
 }
 
-std::string objectChunkPath(std::string_view world, int level, int x, int y)
+std::string objectChunkPath(std::string_view world, int level, int x, int y, std::string_view season)
 {
-	return std::format("meshes\\terrain\\{}\\objects\\{}", vfs::normalizePath(world), chunkFileName(world, level, x, y));
+	return std::format("meshes\\terrain\\{}\\objects\\{}", vfs::normalizePath(world), chunkFileName(world, level, x, y, season));
 }
 
 namespace {
@@ -275,7 +276,17 @@ size_t removeWorldLod(const fs::path& out, std::string_view world)
 	for (const std::string& f : {manifestPath(world), inputsPath(world), ringListPath(world), dynamicListPath(world), standInListPath(world), objectAtlasStatePath(world), treeAtlasPath(world),
 			 treeAtlasPath(world).substr(0, treeAtlasPath(world).size() - 4) + "_n.dds"})
 		n += fs::remove(pathBelow(out, f), ec) ? 1 : 0;
-	const std::string prefix = w + ".";  // textures\lodlite\atlas\<world>.<page>[_n].dds
+	for (const auto season : kSeasonSuffixes) {  // seasonal terrain, manifests, atlas states, tree atlases
+		const std::string s = seasonalName(world, season);
+		n += removeTerrainLod(out, world, season);
+		for (const std::string& f : {manifestPath(s), objectAtlasStatePath(s), treeAtlasPath(s), treeAtlasPath(s).substr(0, treeAtlasPath(s).size() - 4) + "_n.dds",
+				 standInListPath(s)})
+			n += fs::remove(pathBelow(out, f), ec) ? 1 : 0;
+		removeTree(standInFolder(s));
+		n += removeRingList(out, s) ? 1 : 0;
+		n += removeDynamicList(out, s) ? 1 : 0;
+	}
+	const std::string prefix = w + ".";  // textures\lodlite\atlas\<world>.[<season>.]<page>[_n].dds
 	for (auto& e : fs::directory_iterator(pathBelow(out, "textures\\lodlite\\atlas"), ec)) {
 		const std::string name = lower(e.path().filename().string());
 		if (name.starts_with(prefix))
@@ -284,25 +295,71 @@ size_t removeWorldLod(const fs::path& out, std::string_view world)
 	return n;
 }
 
-bool worldLodCurrent(const fs::path& out, std::string_view world, uint64_t key, LargeRefMode largeRefs)
+namespace {
+	// A world's object LOD in out (season: that season's) is whole: every chunk its manifest lists,
+	// the tree atlas, the object atlas pages.
+	bool objectLodPresent(const fs::path& out, std::string_view world, std::string_view season)
+	{
+		const std::string name = seasonalName(world, season);
+		std::error_code ec;
+		const fs::path manifestFile = pathBelow(out, manifestPath(name));
+		if (!fs::exists(manifestFile, ec))
+			return false;
+		const Manifest m = loadManifest(manifestFile);
+		for (auto& [k, e] : m.chunks)
+			if ((!e.empty && !fs::exists(pathBelow(out, objectChunkPath(world, k.level, k.x, k.y, season)), ec)) || !e.textures)
+				return false;  // (no texture list: a manifest from before they were listed; the chunk check adds them)
+		if (m.atlas && !fs::exists(pathBelow(out, treeAtlasPath(name)), ec))
+			return false;
+		return ObjectAtlas::present(out, name);
+	}
+}
+
+size_t removeSeasonLod(const fs::path& out, std::string_view world, std::string_view season, bool objects, bool terrain)
+{
+	size_t n = terrain ? removeTerrainLod(out, world, season) : 0;
+	if (!objects)
+		return n;
+	std::error_code ec;
+	const std::string name = seasonalName(world, season);
+	const Manifest m = loadManifest(pathBelow(out, manifestPath(name)));
+	for (auto& [k, e] : m.chunks)
+		n += fs::remove(pathBelow(out, objectChunkPath(world, k.level, k.x, k.y, season)), ec) ? 1 : 0;
+	for (const std::string& f : {manifestPath(name), treeListPath(world, season), objectAtlasStatePath(name), treeAtlasPath(name),
+			 treeAtlasPath(name).substr(0, treeAtlasPath(name).size() - 4) + "_n.dds", standInListPath(name)})
+		n += fs::remove(pathBelow(out, f), ec) ? 1 : 0;
+	// The season's lists for the SKSE plugin, and its stand-ins.
+	if (const auto r = fs::remove_all(pathBelow(out, standInFolder(name)), ec); r != static_cast<std::uintmax_t>(-1))
+		n += static_cast<size_t>(r);
+	n += removeRingList(out, name) ? 1 : 0;
+	n += removeDynamicList(out, name) ? 1 : 0;
+	const std::string prefix = lower(vfs::normalizePath(name)) + ".";  // textures\lodlite\atlas\<world>.<season>.<page>[_n].dds
+	for (auto& e : fs::directory_iterator(pathBelow(out, "textures\\lodlite\\atlas"), ec)) {
+		const std::string file = lower(e.path().filename().string());
+		if (file.starts_with(prefix) && file.size() > prefix.size() && std::isdigit(static_cast<unsigned char>(file[prefix.size()])))
+			n += fs::remove(e.path(), ec) ? 1 : 0;
+	}
+	return n;
+}
+
+bool worldLodCurrent(const fs::path& out, std::string_view world, uint64_t key, LargeRefMode largeRefs, const std::vector<SeasonOutputs>& seasons)
 {
 	std::ifstream in(pathBelow(out, inputsPath(world)));
 	std::string tag;
 	uint64_t was = 0;
 	if (!(in >> tag >> std::hex >> was) || tag != "inputs" || was != key)
 		return false;
-	std::error_code ec;
-	const fs::path manifestFile = pathBelow(out, manifestPath(world));
-	if (!fs::exists(manifestFile, ec))
+	if (!objectLodPresent(out, world, {}))
 		return false;
-	const Manifest m = loadManifest(manifestFile);
-	for (auto& [k, e] : m.chunks)
-		if ((!e.empty && !fs::exists(pathBelow(out, objectChunkPath(world, k.level, k.x, k.y)), ec)) || !e.textures)
-			return false;  // (no texture list: a manifest from before they were listed; the chunk check adds them)
-	if (m.atlas && !fs::exists(pathBelow(out, treeAtlasPath(world)), ec))
-		return false;
+	for (const auto& s : seasons) {
+		if ((s.objects && !objectLodPresent(out, world, s.suffix)) || (s.terrain && !terrainLodPresent(out, world, s.suffix)))
+			return false;
+		const std::string name = seasonalName(world, s.suffix);  // a season with objects has its own lists
+		if (s.objects && !(standInListCurrent(out, name) && ringListCurrent(out, name, largeRefs) && dynamicListCurrent(out, name)))
+			return false;
+	}
 	return terrainLodPresent(out, world) && flatNormalTexturePresent(out) && pbrLodTexturesPresent(out) && texGenTexturesPresent(out) && standInListCurrent(out, world) && ringListCurrent(out, world, largeRefs) &&
-		dynamicListCurrent(out, world) && ObjectAtlas::present(out, world);
+		dynamicListCurrent(out, world);
 }
 
 void markWorldLodCurrent(const fs::path& out, std::string_view world, uint64_t key)
@@ -310,9 +367,9 @@ void markWorldLodCurrent(const fs::path& out, std::string_view world, uint64_t k
 	replaceFile(pathBelow(out, inputsPath(world)), std::format("inputs {:016x}\n", key));
 }
 
-std::string treeListPath(std::string_view world)
+std::string treeListPath(std::string_view world, std::string_view season)
 {
-	return std::format("meshes\\terrain\\{}\\trees\\{}.lst", vfs::normalizePath(world), world);
+	return std::format("meshes\\terrain\\{}\\trees\\{}.lst", vfs::normalizePath(world), seasonalName(world, season));
 }
 
 WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg, const std::function<void(const std::string&)>& log)
@@ -332,6 +389,9 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		throw std::runtime_error("buildWorldLod: unknown worldspace");
 	const world::Worldspace* world = &wit->second;
 	const auto merged = mergedChildren(model, in.worldId);
+	// Seasonal build: its own chunk names, manifest and atlases; the SKSE plugin's lists are the default build's.
+	const bool seasonal = !in.season.empty();
+	const std::string name = seasonalName(world->editorId, in.season);  // lodlite's own files of this build
 	// Dynamic / animated / quest-switched refs: written to lodlite\<world>.dynamic and omitted from
 	// static BTO chunks + MidRing so animated or toggled objects never draw a frozen duplicate.
 	DynamicSelection dynamicSel;
@@ -383,7 +443,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	for (auto& [k, refs] : buckets)
 		std::ranges::sort(refs, {}, [&](const ChunkRef& r) { return std::pair(model.formKeys.of(r.id), r.id); });
 	stats.collectSeconds = secondsSince(t);
-	say(std::format("{}: {} chunks over levels {}, {} tree models ({:.1f} s)", world->editorId, buckets.size(),
+	say(std::format("{}: {} chunks over levels {}, {} tree models ({:.1f} s)", name, buckets.size(),
 		[&] { std::string s; for (int l : cfg.levels) s += std::format("{}{}", s.empty() ? "" : "/", l); return s; }(), treeScale.size(), stats.collectSeconds));
 
 	// --- tree impostors (GPU, one thread) and the world's atlas
@@ -391,7 +451,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	std::optional<TreeAtlas> atlas;
 	uint64_t atlasHash = 0;
 	BillboardStyle style;
-	style.diffuse = treeAtlasPath(world->editorId);
+	style.diffuse = treeAtlasPath(name);
 	style.normal = style.diffuse.substr(0, style.diffuse.size() - 4) + "_n.dds";
 	if (in.impostors) {
 		std::vector<const TreeImpostor*> used;
@@ -422,7 +482,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 
 	// --- chunks: hash inputs, rebuild what changed, in parallel
 	t = std::chrono::steady_clock::now();
-	const fs::path manifestFile = pathBelow(in.out, manifestPath(world->editorId));
+	const fs::path manifestFile = pathBelow(in.out, manifestPath(name));
 	const Manifest old = loadManifest(manifestFile);
 	// Levels this run builds; the chunks of the others stay as they are (files, manifest lines, slots).
 	const auto buildsLevel = [&](int level) { return std::ranges::contains(cfg.levels, level); };
@@ -433,7 +493,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			atlas->write(atlasFile, in.gpu);
 			stats.atlasWritten = true;
 		}
-		const fs::path listFile = pathBelow(in.out, treeListPath(world->editorId));
+		const fs::path listFile = pathBelow(in.out, treeListPath(world->editorId, in.season));
 		if (!fs::exists(listFile, ec))
 			replaceFile(listFile, std::vector<uint8_t>(4, 0));
 	}
@@ -494,6 +554,8 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		Fnv h;
 		h.add(kBuildVersion).add(j.key).add(cfg.rotation.order).add(cfg.rotation.sign).add(cfg.treeRules.minHeight);
 		h.add(in.texGen ? in.texGen->fingerprint() : 0);
+		if (seasonal && parentStandIns && j.key.level == 4)  // a season's level-4 chunks write its stand-ins (not before 2026-12-18)
+			h.add(uint32_t{0x5EA57A1D});
 		bool trees = false;
 		std::vector<std::pair<int, int>> clipCells;  // cells whose terrain can clip a part of this chunk
 		for (auto& [id, r, w] : *j.refs) {
@@ -538,14 +600,14 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		return h.h;
 	};
 
-	ObjectAtlas objectAtlas(in.out, world->editorId, cfg.atlas, *in.assets);
+	ObjectAtlas objectAtlas(in.out, name, cfg.atlas, *in.assets);
 	const bool slotIdsValid = old.objectAtlas == objectAtlas.generation();
 	// The atlas slots a manifest line points into are all still there (ids are never reused within a
 	// generation; after a reset the old ids mean nothing).
 	auto slotsLive = [&](const ManifestEntry& e) {
 		return e.slots.empty() || (slotIdsValid && std::ranges::all_of(e.slots, [&](uint32_t id) { return objectAtlas.live(id); }));
 	};
-	auto chunkFile = [&](const ChunkKey& k) { return pathBelow(in.out, objectChunkPath(world->editorId, k.level, k.x, k.y)); };
+	auto chunkFile = [&](const ChunkKey& k) { return pathBelow(in.out, objectChunkPath(world->editorId, k.level, k.x, k.y, in.season)); };
 	auto request = [&](const Job& j, const ObjectAtlas* objects) {
 		ChunkRequest req{&model, world, merged, in.lodModels, in.assets, j.key.level, j.key.x, j.key.y, cfg.rotation, j.refs, in.terrain, &covers};
 		req.atlas = objects;
@@ -665,10 +727,10 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 				standInTrees = appendBillboards(childShapes, childWorldTrees(st, world, *parentStandIns), *in.impostors, *atlas, style, cfg.treeRules).trees;
 			j.result.trees = j.trees + standInTrees > 0;
 		}
-		if (standIns)
-			j.standInCells = writeStandInModels(in.out, world->editorId, j.key.x, j.key.y, childShapes);
+		if (standIns)  // (a season's under its name: <world>.<season>)
+			j.standInCells = writeStandInModels(in.out, name, j.key.x, j.key.y, childShapes);
 		else if (j.key.level == 4)
-			removeStandInModels(in.out, world->editorId, j.key.x, j.key.y);
+			removeStandInModels(in.out, name, j.key.x, j.key.y);
 		j.built = true;
 		j.refCount = st.refs;
 		j.clipped = st.clippedTriangles;
@@ -730,7 +792,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			if (fs::remove(chunkFile(k), ec))
 				++stats.levels[k.level].removed;
 			if (k.level == 4)
-				removeStandInModels(in.out, world->editorId, k.x, k.y);
+				removeStandInModels(in.out, name, k.x, k.y);
 		}
 	// Levels not built in this run keep their manifest lines. A line whose atlas slots did not live
 	// through this run (atlas reset, slot moved, freed by an older run), or whose billboards point into
@@ -747,7 +809,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			stale += kept.hash == 0 && !kept.empty;
 		}
 	if (stale)
-		say(std::format("{}: {} chunks of the levels this run skips are stale (their atlas slots or tree atlas changed); build those levels", world->editorId, stale));
+		say(std::format("{}: {} chunks of the levels this run skips are stale (their atlas slots or tree atlas changed); build those levels", name, stale));
 	saveManifest(manifestFile, now);
 	if (const auto skirts = meshes.groundBlendModels(); !skirts.empty()) {
 		size_t shapes = 0;
@@ -758,21 +820,25 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		}
 		say(std::format("{}: ground-blend skirts left out of LOD: {} shapes in {} models: {}", world->editorId, shapes, skirts.size(), names));
 	}
+	// The SKSE plugin's lists. A season's go by its name (<world>.<season>), built from the season's
+	// swaps (the refs' bases are swapped while it builds); the plugin reads the current season's
+	// when they are there (runtime/src/lod/Season), else the default's.
 	// The cells the SKSE plugin gives a stand-in (the models are written with their chunks).
-	const StandInList standIns = writeStandInList(in.out, world->editorId);
+	const StandInList standIns = writeStandInList(in.out, name);
 	stats.standInListCells = standIns.cells;
 	stats.standInListWritten = standIns.written;
-	stats.standInPluginRemoved = removeStandInPlugin(in.out);
+	if (!seasonal)
+		stats.standInPluginRemoved = removeStandInPlugin(in.out);
 	// The refs the SKSE plugin draws in the large-ref grid, in place of their -LargeRef LOD.
 	if (cfg.largeRefs == LargeRefMode::Ring)
-		stats.ring = writeRingList(in.out, model, *world, ring, cfg.rotation);
+		stats.ring = writeRingList(in.out, model, *world, ring, cfg.rotation, name);
 	else
-		stats.ringListRemoved = removeRingList(in.out, world->editorId);
+		stats.ringListRemoved = removeRingList(in.out, name);
 	// Dynamic / animated / quest-switched / night-glow refs drawn by the SKSE plugin.
 	if (in.dynamicModels)
-		stats.dynamic = writeDynamicList(in.out, model, world->editorId, dynamicSel, cfg.rotation);
+		stats.dynamic = writeDynamicList(in.out, model, name, dynamicSel, cfg.rotation);
 	else
-		removeDynamicList(in.out, world->editorId);
+		removeDynamicList(in.out, name);
 	stats.chunkSeconds = secondsSince(t) - stats.textureSeconds - stats.atlasSeconds;
 	stats.totalSeconds = secondsSince(tStart);
 	return stats;
