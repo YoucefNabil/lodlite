@@ -65,7 +65,7 @@ namespace {
 	// 3: dynamic LOD clutter filter tightened (sky clouds, fog, river rapids, lanterns, grain mills);
 	// 2: chunk hash covers the auto-LOD settings of generated models (outputs built while it did not
 	// kept chunks whose generated models changed); 1: alternate textures (MODS) on LOD shapes.
-	// 15: 3D tree LOD of an earlier model only where it fits the tree;
+	// 15: 3D tree LOD of an earlier model only where it fits the tree, unloadable passthru slot 2 textures left out;
 	// 14: upstream 13 with the ultra-trees changes (9: spherenormals copies of dynamic LOD models;
 	// 8: DynDOLOD shape-name terms (ShapeTokens) on LOD models, chunk hash covers a model's terms)
 	constexpr uint64_t kInputsVersion = 15;
@@ -727,8 +727,11 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 				const std::string path = meshesPath(c->path);
 				h.str(path).add(stampOf(path)).add(dressInputsOf(c->path));
 				if (!c->generated)  // its shape-name terms (none: hashed as before)
-					if (const uint8_t t = modelShapeTokens(c->path, meshes))
+					if (const uint8_t t = modelShapeTokens(c->path, meshes)) {
 						h.add(uint32_t{0x5A9E70C}).add(t);
+						if (t & ShapeTokens::PassThru)
+							h.add(uint32_t{1});  // 1: unloadable slot 2 textures left out
+					}
 				if (c->generated)  // simplified with these settings (budgets, errors)
 					h.add(autoLodKey);
 				if (in.terrain && w == world)  // clipped against the terrain wherever its parts reach
