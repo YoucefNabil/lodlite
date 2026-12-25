@@ -33,13 +33,17 @@ class Progress:
         self.total = 0
         self.done = 0
         self.world = ""
+        self.building = False
 
     def feed(self, line: str):
         if line.startswith("worlds with LOD"):
             head = line.split(":", 2)
             if len(head) > 1 and head[1].strip().isdigit():
                 self.total = int(head[1].strip())
+        elif line.startswith("rebuilding "):
+            self.building = True
         elif line.startswith("--- "):
+            self.building = True
             self.world = line[4:].strip()
             self.done += 1
         elif ": up to date" in line:
@@ -48,8 +52,9 @@ class Progress:
 
     def label(self, last: str) -> str:
         if not self.total or not self.world:
-            return "Reading the load order..."
-        return f"World {min(self.done, self.total)} of {self.total}: {self.world}\n{last[:110]}"
+            return f"Updating distant LOD...\n{last[:110]}" if self.building else "Checking distant LOD..."
+        verb = "Updating world" if self.building else "Checking world"
+        return f"{verb} {min(self.done, self.total)} of {self.total}: {self.world}\n{last[:110]}"
 
 
 class Lodlite(mobase.IPluginTool):
@@ -75,7 +80,7 @@ class Lodlite(mobase.IPluginTool):
         return "Updates lodlite's distant LOD from the load order before the game starts (and from the Tools menu)."
 
     def version(self) -> mobase.VersionInfo:
-        return mobase.VersionInfo(0, 7, 2, mobase.ReleaseType.ALPHA)
+        return mobase.VersionInfo(0, 7, 3, mobase.ReleaseType.ALPHA)
 
     def displayName(self) -> str:
         return "lodlite: Update LOD"
@@ -276,8 +281,8 @@ class Lodlite(mobase.IPluginTool):
         return self._build(cli, args, out_dir, Path(self._org.basePath()) / "logs" / "lodlite.log", for_launch)
 
     def _build(self, cli: Path, args: List[str], out_dir: Path, log: Path, for_launch: bool) -> bool:
-        dialog = QProgressDialog("Reading the load order...", "Skip" if for_launch else "Cancel", 0, 0, self._parent())
-        dialog.setWindowTitle("lodlite: updating distant LOD")
+        dialog = QProgressDialog("Checking distant LOD...", "Skip" if for_launch else "Cancel", 0, 0, self._parent())
+        dialog.setWindowTitle("lodlite: checking distant LOD")
         dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
         dialog.setMinimumDuration(3000 if for_launch else 0)  # avoids flashing on a ~1.5-2.5 s up-to-date launch
         dialog.setMinimumWidth(560)
@@ -299,6 +304,8 @@ class Lodlite(mobase.IPluginTool):
                     lines.append(line)
                     progress.feed(line)
             if lines:
+                if progress.building:
+                    dialog.setWindowTitle("lodlite: updating distant LOD")
                 dialog.setMaximum(progress.total)
                 dialog.setValue(min(progress.done, progress.total))
                 dialog.setLabelText(progress.label(lines[-1]))

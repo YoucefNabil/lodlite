@@ -220,8 +220,10 @@ uint64_t Mo2Assets::copiesStamp(std::string_view dataPath) const
 	Fnv h;
 	h.str(n);
 	bool any = false;
+	// looseCopies(n) is already sorted by priority (folder ascending); omit the absolute folder
+	// index so enabling/disabling/reordering unrelated mods does not invalidate unchanged copies.
 	for (const auto& l : looseCopies(n)) {
-		h.add(l.folder).add(l.size).add(l.time);
+		h.add(l.size).add(l.time);
 		any = true;
 	}
 	for (size_t i = 0; i < archives_.size(); ++i)
@@ -246,12 +248,14 @@ void Mo2Assets::forEachCopy(std::string_view dataPath, const std::function<void(
 
 uint64_t Mo2Assets::fingerprint(const std::vector<std::string>& folders, const std::vector<std::string>& except) const
 {
-	std::vector<std::string> skip;
+	std::vector<std::string> prefixes, skip;
+	prefixes.reserve(folders.size());
+	for (auto& f : folders)
+		prefixes.push_back(folderPrefix(f));
 	for (auto& e : except)
 		skip.push_back(folderPrefix(e));
 	Fnv h;
-	for (auto& f : folders) {
-		const std::string prefix = folderPrefix(f);
+	for (const auto& prefix : prefixes) {
 		h.str(prefix);
 		const std::string* last = nullptr;
 		uint64_t rank = 0;  // 0: the winner, then the copies it overrides
@@ -263,15 +267,50 @@ uint64_t Mo2Assets::fingerprint(const std::vector<std::string>& folders, const s
 			h.str(it->path).add(rank).add(it->size).add(it->time);
 		}
 	}
-	for (uint64_t s : archiveStamps_)
-		h.add(s);
+	// Hash only archive entries matching the requested folders (in deterministic sorted order)
+	// so unrelated BSAs (e.g. clothing/weapon/voice mods) do not invalidate this fingerprint.
+	std::vector<std::string> matched;
+	for (size_t i = 0; i < archives_.size(); ++i) {
+		matched.clear();
+		archives_[i].forEachName([&](const std::string& p) {
+			if (std::ranges::any_of(prefixes, [&](const std::string& pref) { return p.starts_with(pref); }) &&
+				!std::ranges::any_of(skip, [&](const std::string& s) { return p.starts_with(s); }))
+				matched.push_back(p);
+		});
+		if (matched.empty())
+			continue;
+		std::ranges::sort(matched);
+		h.add(archiveStamps_[i]).add(matched.size());
+		for (const auto& p : matched)
+			h.str(p);
+	}
 	return h.h;
 }
 
 uint64_t Mo2Assets::lodDiscoveryFingerprint() const
 {
+	auto isDiscoveryMesh = [](const std::string& p) {
+		if (!p.starts_with("meshes\\") || p.starts_with("meshes\\terrain\\") || p.starts_with("meshes\\lodlite\\"))
+			return false;
+		if (!p.ends_with(".nif"))
+			return false;
+		if (p.starts_with("meshes\\dyndolod\\"))
+			return true;
+		const size_t slash = p.find_last_of('\\');
+		const std::string_view name = slash == std::string_view::npos ? std::string_view(p) : std::string_view(p).substr(slash + 1);
+		return name.find("_lod") != std::string_view::npos;
+	};
+	auto isDiscoveryTex = [](const std::string& p) {
+		if (!p.starts_with("textures\\") || p.starts_with("textures\\lodlite\\") || p.starts_with("textures\\terrain\\"))
+			return false;
+		return p.ends_with(".dds") && (p.starts_with("textures\\lod\\") || p.ends_with("noalpha.dds"));
+	};
+	auto isDiscoveryLodSettings = [](const std::string& p) {
+		return p.starts_with("lodsettings\\") && p.ends_with(".lod");
+	};
+
 	Fnv h;
-	h.add(uint64_t{1});  // discovery filter version
+	h.add(uint64_t{2});  // discovery filter version (2: filter BSAs by discovery predicate, drop top-level dyndolod\ covered by TexGenRules)
 	auto hashRange = [&](std::string_view prefix, auto&& keep) {
 		const std::string p = folderPrefix(prefix);
 		h.str(p);
@@ -285,26 +324,27 @@ uint64_t Mo2Assets::lodDiscoveryFingerprint() const
 			h.str(it->path).add(rank).add(it->size).add(it->time);
 		}
 	};
-	hashRange("dyndolod", [](const std::string&) { return true; });
-	hashRange("lodsettings", [](const std::string&) { return true; });
-	hashRange("meshes", [](const std::string& p) {
-		if (p.starts_with("meshes\\terrain\\") || p.starts_with("meshes\\lodlite\\"))
-			return false;
-		if (!p.ends_with(".nif"))
-			return false;
-		if (p.starts_with("meshes\\dyndolod\\"))
-			return true;
-		const size_t slash = p.find_last_of('\\');
-		const std::string_view name = slash == std::string::npos ? std::string_view(p) : std::string_view(p).substr(slash + 1);
-		return name.find("_lod") != std::string_view::npos;
-	});
-	hashRange("textures", [](const std::string& p) {
-		if (p.starts_with("textures\\lodlite\\") || p.starts_with("textures\\terrain\\"))
-			return false;
-		return p.ends_with(".dds") && (p.starts_with("textures\\lod\\") || p.ends_with("noalpha.dds"));
-	});
-	for (uint64_t s : archiveStamps_)
-		h.add(s);
+	hashRange("lodsettings", isDiscoveryLodSettings);
+	hashRange("meshes", isDiscoveryMesh);
+	hashRange("textures", isDiscoveryTex);
+
+	// Hash only archives that contain LOD-discovery files (and their matching entry paths) so
+	// adding/removing/updating unrelated BSAs (clothing, weapons, audio, animations) never forces
+	// a rebuild; full meshes/textures inside BSAs are tracked per-world in lodlite\<world>.deps.
+	std::vector<std::string> matched;
+	for (size_t i = 0; i < archives_.size(); ++i) {
+		matched.clear();
+		archives_[i].forEachName([&](const std::string& p) {
+			if (isDiscoveryLodSettings(p) || isDiscoveryMesh(p) || isDiscoveryTex(p))
+				matched.push_back(p);
+		});
+		if (matched.empty())
+			continue;
+		std::ranges::sort(matched);
+		h.add(archiveStamps_[i]).add(matched.size());
+		for (const auto& p : matched)
+			h.str(p);
+	}
 	return h.h;
 }
 

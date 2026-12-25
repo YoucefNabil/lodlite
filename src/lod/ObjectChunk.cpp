@@ -187,7 +187,7 @@ std::vector<ChildWorldLod> childWorldLod(const world::WorldModel& model, uint32_
 	const auto* parent = model.worlds.contains(worldId) ? &model.worlds.at(worldId) : nullptr;
 	if (!parent)
 		return r;
-	const ParentTwins twins(model, parent, worldRefs(parent, {}));
+	const ParentTwins twins(model, parent, worldRefs(parent, {}), true);
 	for (auto& [id, c] : model.children(worldId)) {
 		ChildWorldLod w{c};
 		// Only merge child worldspaces that share both parent land and parent LOD (walled cities
@@ -568,11 +568,145 @@ std::vector<ChunkRef> worldRefs(const world::Worldspace* world, const std::vecto
 	return out;
 }
 
-ParentTwins::ParentTwins(const world::WorldModel& model, const world::Worldspace* parent, const std::vector<ChunkRef>& refs) : model_(model)
+namespace {
+	constexpr float kTwinGridCell = 512.0f;
+
+	uint64_t twinGridKey(int gx, int gy)
+	{
+		return (uint64_t{static_cast<uint32_t>(gx)} << 32) | static_cast<uint32_t>(gy);
+	}
+
+	std::pair<int, int> twinGridCell(const std::array<float, 3>& pos)
+	{
+		return {static_cast<int>(std::floor(pos[0] / kTwinGridCell)), static_cast<int>(std::floor(pos[1] / kTwinGridCell))};
+	}
+
+	float twinDist2(const std::array<float, 3>& a, const std::array<float, 3>& b)
+	{
+		const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+		return dx * dx + dy * dy + dz * dz;
+	}
+}
+
+WorldBox worldBounds(const world::BaseObject& base, const world::Placement& placement)
+{
+	WorldBox out;
+	if (!base.hasBounds)
+		return out;
+	const float s = placement.scale > 0.0f ? placement.scale : 1.0f;
+	const float xs[2] = {base.bounds[0] * s, base.bounds[3] * s};
+	const float ys[2] = {base.bounds[1] * s, base.bounds[4] * s};
+	const float zs[2] = {base.bounds[2] * s, base.bounds[5] * s};
+	const Mat3 rot = rotationMatrix(placement.rot, RotationConvention{});
+	out.lo = {FLT_MAX, FLT_MAX, FLT_MAX};
+	out.hi = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+	for (float x : xs)
+		for (float y : ys)
+			for (float z : zs) {
+				const auto r = apply(rot, {x, y, z});
+				for (int k = 0; k < 3; ++k) {
+					const float w = placement.pos[k] + r[k];
+					out.lo[k] = std::min(out.lo[k], w);
+					out.hi[k] = std::max(out.hi[k], w);
+				}
+			}
+	out.valid = true;
+	return out;
+}
+
+float boxCoverage(const WorldBox& a, const WorldBox& b, float margin)
+{
+	if (!a.valid || !b.valid)
+		return 0.0f;
+	double volA = 1.0, volI = 1.0;
+	for (int k = 0; k < 3; ++k) {
+		const double ea = std::max(1.0, static_cast<double>(a.hi[k] - a.lo[k]));
+		const double lo = std::max(static_cast<double>(a.lo[k]), static_cast<double>(b.lo[k]) - margin);
+		const double hi = std::min(static_cast<double>(a.hi[k]), static_cast<double>(b.hi[k]) + margin);
+		volA *= ea;
+		volI *= std::max(0.0, hi - lo);
+	}
+	return static_cast<float>(volI / volA);
+}
+
+std::string twinModelStem(std::string_view path)
+{
+	std::string s(path);
+	if (const size_t slash = s.find_last_of("\\/"); slash != std::string::npos)
+		s = s.substr(slash + 1);
+	if (const size_t dot = s.rfind('.'); dot != std::string::npos)
+		s.resize(dot);
+	return lower(s);
+}
+
+std::string normTwinStem(std::string_view stem)
+{
+	static constexpr std::string_view kSuffixes[] = {"_ext", "ext", "_int", "int", "inner", "outer", "city"};
+	for (const std::string_view suf : kSuffixes)
+		if (stem.size() > suf.size() + 3 && stem.ends_with(suf))
+			return std::string(stem.substr(0, stem.size() - suf.size()));
+	return std::string(stem);
+}
+
+float yawDiffDeg(float aRad, float bRad)
+{
+	constexpr float kRadToDeg = 57.29577951308232f;
+	float d = std::fmod((aRad - bRad) * kRadToDeg, 360.0f);
+	if (d > 180.0f) d -= 360.0f;
+	if (d < -180.0f) d += 360.0f;
+	return std::abs(d);
+}
+
+bool isTwinMarkerModel(std::string_view path)
+{
+	if (path.empty())
+		return true;
+	const std::string p = lower(path);
+	if (p.starts_with("markers\\") || p.starts_with("markers/") || p.find("\\markers\\") != std::string::npos)
+		return true;
+	const std::string st = twinModelStem(p);
+	return st.starts_with("marker") || st.find("collisionmarker") != std::string::npos;
+}
+
+void ParentTwins::addParentRef(const world::Placement* r)
+{
+	if (strict_) {
+		if (r->alwaysPresent())
+			parentByModel_.emplace(modelOf(r), r);
+		return;
+	}
+	auto bit = model_.bases.find(r->base);
+	if (bit == model_.bases.end() || !objectLodCandidate(bit->second.kind) || isTwinMarkerModel(bit->second.model))
+		return;
+	const auto& base = bit->second;
+	Entry e;
+	e.ref = r;
+	e.base = &base;
+	e.stem = twinModelStem(base.model);
+	e.normStem = normTwinStem(e.stem);
+	e.box = worldBounds(base, *r);
+	e.maxExtent = e.box.maxExtent();
+	e.alwaysPresent = r->alwaysPresent();
+	e.hasLod = base.hasLodModel();
+	const auto [gx, gy] = twinGridCell(r->pos);
+	grid_[twinGridKey(gx, gy)].push_back(std::move(e));
+}
+
+ParentTwins::ParentTwins(const world::WorldModel& model, const world::Worldspace* parent, const std::vector<ChunkRef>& refs, bool strict) :
+	model_(model), strict_(strict)
 {
 	for (auto& r : refs)
-		if (r.world == parent && r.ref->alwaysPresent())
-			parentByModel_.emplace(modelOf(r.ref), r.ref);
+		if (r.world == parent)
+			addParentRef(r.ref);
+}
+
+ParentTwins::ParentTwins(const world::WorldModel& model, const world::Worldspace* parent) :
+	model_(model), strict_(false)
+{
+	if (!parent)
+		return;
+	for (auto& [id, r] : parent->refs)
+		addParentRef(&r);
 }
 
 std::string ParentTwins::modelOf(const world::Placement* p) const
@@ -583,12 +717,65 @@ std::string ParentTwins::modelOf(const world::Placement* p) const
 
 bool ParentTwins::contains(const world::Placement* p) const
 {
-	auto [lo, hi] = parentByModel_.equal_range(modelOf(p));
-	for (auto it = lo; it != hi; ++it) {
-		const float dx = it->second->pos[0] - p->pos[0], dy = it->second->pos[1] - p->pos[1], dz = it->second->pos[2] - p->pos[2];
-		if (dx * dx + dy * dy + dz * dz < 64.0f)
-			return true;
+	if (strict_) {
+		auto [lo, hi] = parentByModel_.equal_range(modelOf(p));
+		for (auto it = lo; it != hi; ++it)
+			if (twinDist2(it->second->pos, p->pos) < 64.0f)
+				return true;
+		return false;
 	}
+	auto bit = model_.bases.find(p->base);
+	if (bit == model_.bases.end() || isTwinMarkerModel(bit->second.model))
+		return false;
+	const auto& base = bit->second;
+	const std::string st = twinModelStem(base.model);
+	const std::string nst = normTwinStem(st);
+	const WorldBox cbox = worldBounds(base, *p);
+	const float cmax = cbox.maxExtent();
+	const auto [gx, gy] = twinGridCell(p->pos);
+	for (int dx = -1; dx <= 1; ++dx)
+		for (int dy = -1; dy <= 1; ++dy) {
+			const auto it = grid_.find(twinGridKey(gx + dx, gy + dy));
+			if (it == grid_.end())
+				continue;
+			for (const auto& e : it->second) {
+				const float d2 = twinDist2(e.ref->pos, p->pos);
+				if (d2 > 256.0f * 256.0f)
+					continue;
+				// 1. Exact same stem within 32 u of ANY parent ref (including disabled/deleted/switchable):
+				// prevents outskirts mods that disable a vanilla Tamriel rock/wall from having the
+				// forgotten backdrop twin resurrected from the city child worldspace.
+				if (d2 <= 32.0f * 32.0f && e.stem == st)
+					return true;
+				if (!e.alwaysPresent)
+					continue;
+				// 2. Same or exterior/interior/city normalized stem, allowing nudges up to min(256, 25% extent)
+				// when yaw matches and (for > 32 u) the 3D OBND boxes genuinely overlap by >= 50%.
+				if (e.stem == st || e.normStem == nst) {
+					const float lim = std::clamp(0.25f * std::max(cmax, e.maxExtent), 32.0f, 256.0f);
+					if (d2 <= lim * lim && yawDiffDeg(p->rot[2], e.ref->rot[2]) <= 25.0f) {
+						if (d2 <= 32.0f * 32.0f) {
+							if (!cbox.valid || !e.box.valid || e.maxExtent >= 0.55f * cmax)
+								return true;
+						} else if (cbox.valid && e.box.valid && boxCoverage(cbox, e.box, 0.0f) >= 0.50f) {
+							return true;
+						}
+					}
+				}
+				// 3. Different-stem same-origin twin (<= 16 u): symmetric 3D OBND coverage >= 70%
+				// (e.g. WRWallMainGate01 vs WRWallMainGate01EXT, modded ClosedCities vs Exterior gatehouses,
+				// SolitudeRockArch03Int vs SolitudeRockArch03), or one-way >= 70% inside a composite *lod* parent.
+				if (d2 <= 16.0f * 16.0f && cbox.valid && e.box.valid) {
+					const float covC = boxCoverage(cbox, e.box, 32.0f);
+					if (covC >= 0.70f) {
+						if (boxCoverage(e.box, cbox, 32.0f) >= 0.70f)
+							return true;
+						if (e.hasLod && e.stem.find("lod") != std::string::npos)
+							return true;
+					}
+				}
+			}
+		}
 	return false;
 }
 
@@ -703,7 +890,10 @@ std::vector<nif::LodShape> buildObjectChunk(const ChunkRequest& req, MeshCache& 
 	const std::vector<ChunkRef> collected = req.refs ? std::vector<ChunkRef>{} : collectChunkRefs(req);
 	const std::vector<ChunkRef>& refs = req.refs ? *req.refs : collected;
 
-	const ParentTwins twins(*req.model, req.world, refs);
+	std::optional<ParentTwins> localTwins;
+	if (!req.twins)
+		localTwins.emplace(*req.model, req.world, refs);
+	const ParentTwins& twins = req.twins ? *req.twins : *localTwins;
 
 	// Counts a texture a shape names that no mod or archive has (ChunkStats::missingTextures).
 	auto checkTexture = [&](const std::string& t) {
@@ -774,7 +964,9 @@ std::vector<nif::LodShape> buildObjectChunk(const ChunkRequest& req, MeshCache& 
 			std::string rawNormal = m.material.textures[1];
 			if (!placed) {
 				const std::string diffPath = texturesPath(rawDiffuse);
-				if (!diffPath.empty() && !diffPath.starts_with(kLodliteTextures) && req.assets && req.assets->stamp(diffPath) &&
+				if (diffPath.empty())
+					continue;  // empty diffuse leaves BSLightingShaderMaterial::diffuseTexture null (CTD in BSUtilityShader depth pass)
+				if (!diffPath.starts_with(kLodliteTextures) && req.assets && req.assets->stamp(diffPath) &&
 					!meshes.isLoadableTexture(diffPath)) {
 					++st.missingTextures[diffPath + " (unloadable DDS)"];
 					continue;
@@ -848,7 +1040,10 @@ ChunkPlan planChunk(const ChunkRequest& req, MeshCache& meshes, bool planAtlas)
 {
 	const std::vector<ChunkRef> collected = req.refs ? std::vector<ChunkRef>{} : collectChunkRefs(req);
 	const std::vector<ChunkRef>& refs = req.refs ? *req.refs : collected;
-	const ParentTwins twins(*req.model, req.world, refs);
+	std::optional<ParentTwins> localTwins;
+	if (!req.twins)
+		localTwins.emplace(*req.model, req.world, refs);
+	const ParentTwins& twins = req.twins ? *req.twins : *localTwins;
 	ChunkPlan plan;
 	auto& keys = plan.atlasKeys;
 	for (auto& cr : refs) {
@@ -862,6 +1057,8 @@ ChunkPlan planChunk(const ChunkRequest& req, MeshCache& meshes, bool planAtlas)
 		const world::Terrain* clip = clipTerrain(req, cr);
 		const Mat3 rot = rotationMatrix(cr.ref->rot, req.rotation);
 		for (auto& m : *parts) {
+			if (texturesPath(m.material.textures[0]).empty())
+				continue;
 			// Every part, as dressing lists the PBR and TexGen textures to write for all of them.
 			for (auto& t : m.material.textures)
 				if (t.size() > kLodliteTextures.size() && iequals(std::string_view(t).substr(0, kLodliteTextures.size()), kLodliteTextures))

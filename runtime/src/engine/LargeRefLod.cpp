@@ -105,11 +105,16 @@ namespace {
 	constexpr std::uint32_t kCheckMs = 250;
 
 	// Per terrain manager (each has its own quadtree): main thread only (terrain tick).
+	struct HandledCell
+	{
+		std::uint32_t hideAtMs = 0;
+		const std::byte* block = nullptr;  // loaded objectBlock updated; reloads get a new block
+	};
 	struct RefreshState
 	{
 		std::uint32_t lastCheckMs = 0;
 		RE::TESWorldSpace* world = nullptr;
-		std::unordered_map<std::uint32_t, std::uint32_t> refreshed;  // cell key -> hide time handled
+		std::unordered_map<std::uint32_t, HandledCell> refreshed;  // cell key -> hide time + block handled
 	};
 	std::unordered_map<std::byte*, RefreshState> s_refresh;
 
@@ -136,20 +141,29 @@ namespace {
 			auto& countdowns = *reinterpret_cast<Countdowns*>(data + kCountdownOffset);
 			std::erase_if(refreshed, [&](const auto& e) {
 				auto it = countdowns.find(e.first);
-				return it == countdowns.end() || it->second.hideAtMs != e.second;
+				return it == countdowns.end() || it->second.hideAtMs != e.second.hideAtMs;
 			});
-			for (auto& [key, c] : countdowns)
-				if (c.hideAtMs != kUnset && static_cast<std::int32_t>(now - c.hideAtMs) > 0 && !refreshed.contains(key)) {
-					due.push_back(key);
-					dueHideAt.push_back(c.hideAtMs);
+			for (auto& [key, c] : countdowns) {
+				if (c.hideAtMs == kUnset || static_cast<std::int32_t>(now - c.hideAtMs) <= 0)
+					continue;
+				if (const auto it = refreshed.find(key); it != refreshed.end()) {
+					// If the node's object LOD block was unloaded and reloaded (occlusion or
+					// teleport/world change) while countdowns kept the same hideAtMs, re-run
+					// UpdateSegments so the reloaded block hides its -LargeRef segments too.
+					if (LoadedObjectBlock(a_manager, key) == it->second.block)
+						continue;
+					refreshed.erase(it);
 				}
+				due.push_back(key);
+				dueHideAt.push_back(c.hideAtMs);
+			}
 		}
 		// Only cells whose node was updated count as handled; the others (block still loading, or no
 		// level-4 node there) are tried again next check, a quadtree walk each.
 		const auto reached = RefreshCellSegments(a_manager, due);
 		for (std::size_t i = 0; i < due.size(); ++i)
 			if (reached[i])
-				refreshed.emplace(due[i], dueHideAt[i]);
+				refreshed.emplace(due[i], HandledCell{ dueHideAt[i], reached[i] });
 	}
 
 }

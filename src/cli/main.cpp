@@ -11,6 +11,13 @@
 
 #ifdef _WIN32
 #include <windows.h>
+
+// Hint NVIDIA Optimus and AMD Switchable Graphics to route lodlite_cli to the discrete GPU
+// instead of an integrated GPU (prevents WDDM TDR 0x887A0005 during BC7 atlas compression).
+extern "C" {
+	__declspec(dllexport) DWORD NvOptimusEnablement = 0x00000001;
+	__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
 #endif
 
 using namespace lodlite::cli;

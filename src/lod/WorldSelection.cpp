@@ -103,13 +103,17 @@ LodWorldSelection lodWorlds(const world::WorldModel& model, const vfs::AssetSour
 	return sel;
 }
 
-uint64_t lodWorldsKey(const vfs::AssetSource& assets, const std::vector<std::string>& plugins)
+uint64_t lodWorldsKey(const vfs::AssetSource& assets, const std::vector<std::string>& plugins, std::optional<uint64_t> pluginsKey)
 {
 	Fnv h;
 	h.str(kHeader);
-	for (const auto& p : plugins)
-		if (!world::isGeneratedLodPlugin(p))
-			h.str(vfs::normalizePath(p)).add(assets.stamp(p));
+	if (pluginsKey) {
+		h.add(*pluginsKey);
+	} else {
+		for (const auto& p : plugins)
+			if (!world::isGeneratedLodPlugin(p))
+				h.str(vfs::normalizePath(p)).add(assets.stamp(p));
+	}
 	h.add(assets.fingerprint({"lodsettings"}, {}));
 	for (auto& [world, chunks] : shippedObjectLod(assets))
 		for (auto& c : chunks)
