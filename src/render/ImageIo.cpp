@@ -1,6 +1,7 @@
 #include "ImageIo.h"
 #include "GpuImpl.h"
 #include "AlphaCoverage.h"
+#include "util/Files.h"
 
 #include <DirectXTex.h>
 #include <objbase.h>
@@ -135,8 +136,9 @@ namespace {
 void saveDds(const Image& img, const std::filesystem::path& path, const DdsOptions& options, Gpu* gpu)
 {
 	const DirectX::ScratchImage s = prepareDds(img, options, gpu);
-	std::filesystem::create_directories(path.parent_path());
-	check(DirectX::SaveToDDSFile(s.GetImages(), s.GetImageCount(), s.GetMetadata(), DirectX::DDS_FLAGS_NONE, path.c_str()), "SaveToDDSFile");
+	const auto lp = winLongPath(path);
+	std::filesystem::create_directories(lp.parent_path());
+	check(DirectX::SaveToDDSFile(s.GetImages(), s.GetImageCount(), s.GetMetadata(), DirectX::DDS_FLAGS_NONE, lp.c_str()), "SaveToDDSFile");
 }
 
 std::vector<uint8_t> encodeDds(const Image& img, const DdsOptions& options, Gpu* gpu)
@@ -217,8 +219,9 @@ std::optional<LinearImage> loadDdsLinear(const std::vector<uint8_t>& bytes, uint
 void savePng(const Image& img, const std::filesystem::path& path)
 {
 	(void)CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // WIC; S_FALSE / mode mismatch are fine
-	std::filesystem::create_directories(path.parent_path());
-	check(DirectX::SaveToWICFile(view(img), DirectX::WIC_FLAGS_NONE, DirectX::GetWICCodec(DirectX::WIC_CODEC_PNG), path.c_str()), "SaveToWICFile");
+	const auto lp = winLongPath(path);
+	std::filesystem::create_directories(lp.parent_path());
+	check(DirectX::SaveToWICFile(view(img), DirectX::WIC_FLAGS_NONE, DirectX::GetWICCodec(DirectX::WIC_CODEC_PNG), lp.c_str()), "SaveToWICFile");
 }
 
 std::optional<std::array<uint32_t, 2>> ddsSize(const std::vector<uint8_t>& b)

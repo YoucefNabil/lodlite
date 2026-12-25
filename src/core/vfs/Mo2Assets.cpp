@@ -46,7 +46,7 @@ namespace {
 	void walk(const fs::path& dir, const std::string& rel, std::vector<Found>& out)
 	{
 		std::error_code ec;
-		for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+		for (fs::directory_iterator it(winLongPath(dir), fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
 			std::string path = rel + fromU8(it->path().filename().u8string());
 			lowerFrom(path, rel.size());
 			std::error_code e2;
@@ -92,7 +92,7 @@ Mo2Assets::Mo2Assets(const Mo2Instance& mo2, const std::vector<std::string>& plu
 	std::sort(std::execution::par, loose_.begin(), loose_.end(),
 		[](const Loose& a, const Loose& b) { return std::tie(a.path, a.folder) < std::tie(b.path, b.folder); });
 
-	std::vector<std::string> names = mo2.iniArchives();
+	std::vector<std::string> names = mo2.iniArchives(pluginsInOrder);
 	for (auto& p : pluginsInOrder) {
 		const std::string stem = pathU8(u8path(p).stem());
 		names.push_back(stem + ".bsa");
@@ -238,7 +238,8 @@ void Mo2Assets::forEachCopy(std::string_view dataPath, const std::function<void(
 {
 	const std::string n = normalizePath(dataPath);
 	for (const auto& l : looseCopies(n)) {
-		fn(readFile(fullPath(l)));
+		if (auto b = readBytes(fullPath(l)))
+			fn(*b);
 	}
 	for (auto it = archives_.rbegin(); it != archives_.rend(); ++it)
 		if (it->contains(n))

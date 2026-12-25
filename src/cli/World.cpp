@@ -152,7 +152,9 @@ namespace {
 			if (a.world != "all")
 				return worldList(a);
 			const uint64_t key = lod::lodWorldsKey(assets, names, pluginKey.key);
-			auto sel = lod::cachedLodWorlds(a.out, key);
+			auto sel = a.force ? std::nullopt : lod::cachedLodWorlds(a.out, key);
+			if (sel && sel->empty())
+				sel.reset();  // never stay stuck on a cached 0-world result; re-check and print skip reasons
 			const bool cached = sel.has_value();
 			if (!cached) {
 				const auto found = lod::lodWorlds(parts().model, assets);
@@ -226,9 +228,14 @@ namespace {
 			in.settings = settings.value_or(lod::LodSettings{});
 			auto st = lod::buildWorldLod(in, cfg, [](const std::string& s) { std::println("{}", s); });
 
-			if (p.impostors)
-				std::println("tree LOD: {} models; atlas {} models, {}x{}{} ({:.1f} s)", st.treeModels, st.atlasModels, st.atlasWidth, st.atlasHeight,
-					st.atlasWritten ? ", written" : ", unchanged", st.treeSeconds);
+			if (p.impostors) {
+				if (st.atlasPages > 1)
+					std::println("tree LOD: {} models; atlas {} models, {} pages (up to {}x{}){} ({:.1f} s)", st.treeModels, st.atlasModels, st.atlasPages,
+						st.atlasWidth, st.atlasHeight, st.atlasWritten ? ", written" : ", unchanged", st.treeSeconds);
+				else
+					std::println("tree LOD: {} models; atlas {} models, {}x{}{} ({:.1f} s)", st.treeModels, st.atlasModels, st.atlasWidth, st.atlasHeight,
+						st.atlasWritten ? ", written" : ", unchanged", st.treeSeconds);
+			}
 		for (auto& [level, ls] : st.levels)
 			std::println("level {:2}: {} chunks: {} built, {} unchanged, {} empty, {} removed; built: {} refs, {} trees, {} vertices, {} triangles ({} under ground or water clipped)", level,
 				ls.chunks, ls.built, ls.unchanged, ls.empty, ls.removed, ls.refs, ls.trees, ls.vertices, ls.triangles, ls.clippedTriangles);

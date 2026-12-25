@@ -118,34 +118,57 @@ namespace {
 	}
 }
 
-std::optional<LodModelChoice> chooseLodModel(const world::BaseObject& base, int levelIdx, const LodModelIndex* lodModels, const vfs::AssetSource& assets)
+std::vector<LodModelChoice> chooseLodModelCandidates(const world::BaseObject& base, int levelIdx, const LodModelIndex* lodModels, const vfs::AssetSource& assets)
 {
-	std::optional<LodModelChoice> byName;
+	std::vector<LodModelChoice> out;
+	std::unordered_set<std::string> seen;
+	auto push = [&](std::string path, const char* source) {
+		const std::string key = lower(meshesPath(path));
+		if (seen.insert(key).second)
+			out.push_back(LodModelChoice{std::move(path), source});
+	};
+
+	std::vector<std::string> byName;
+	if (lodModels)
+		byName = lodModels->findAll(base.model, levelIdx, assets);
+	std::vector<std::string> earlierMatches;
 	if (lodModels) {
-		if (auto p = lodModels->find(base.model, levelIdx, assets))
-			byName = LodModelChoice{*p, "file name"};
-		else
-			for (const auto& earlier : base.earlierModels)
-				if (auto e = lodModels->find(earlier, levelIdx, assets); e && lodModels->fitsEarlier(base.model, earlier, *e, assets)) {
-					byName = LodModelChoice{*e, "file name (earlier model)"};
-					break;
-				}
+		for (const auto& earlier : base.earlierModels)
+			for (auto& e : lodModels->findAll(earlier, levelIdx, assets))
+				if (lodModels->fitsEarlier(base.model, earlier, e, assets))
+					earlierMatches.push_back(std::move(e));
 	}
+
 	const std::string& mnam = base.kind == world::BaseKind::Static ? base.lod[levelIdx] : std::string();
+	const bool mnamFits = mnam.empty() || base.earlierModels.empty() || !lodModels ||
+		lodModels->fitsEarlier(base.model, base.earlierModels.front(), mnam, assets);
+	const bool mnamPresent = !mnam.empty() && mnamFits && assets.stamp(meshesPath(mnam)) != 0;
+	const std::string primaryByName = !byName.empty() ? byName.front() : !earlierMatches.empty() ? earlierMatches.front() : std::string();
 	// The record's own assignment is the more specific choice when it names the same model
 	// family as the file-name match: snow variants (_lod_0l / _lod_0h, light and heavy snow)
 	// and a finer level than the numbered files fill in (mountains: level 0 model at LOD4,
 	// where the numbered files start at _lod_1). A family that differs is an assignment for a
 	// model the record no longer uses: the file-name match wins.
-	const bool mnamFits = mnam.empty() || base.earlierModels.empty() || !lodModels ||
-		lodModels->fitsEarlier(base.model, base.earlierModels.front(), mnam, assets);
-	if (!mnam.empty() && mnamFits && (!byName || lodFamily(mnam) == lodFamily(byName->path)) && assets.stamp(meshesPath(mnam)))
-		return LodModelChoice{mnam, "MNAM"};
-	if (byName)
-		return byName;
-	if (!mnam.empty() && mnamFits)
-		return LodModelChoice{mnam, "MNAM"};
-	return std::nullopt;
+	const bool mnamFirst = mnamPresent && (primaryByName.empty() || lodFamily(mnam) == lodFamily(primaryByName));
+	if (mnamFirst)
+		push(mnam, "MNAM");
+	for (auto& p : byName)
+		push(std::move(p), "file name");
+	if (mnamPresent && !mnamFirst)
+		push(mnam, "MNAM");
+	for (auto& e : earlierMatches)
+		push(std::move(e), "file name (earlier model)");
+	if (out.empty() && !mnam.empty() && mnamFits)
+		push(mnam, "MNAM");
+	return out;
+}
+
+std::optional<LodModelChoice> chooseLodModel(const world::BaseObject& base, int levelIdx, const LodModelIndex* lodModels, const vfs::AssetSource& assets)
+{
+	auto cands = chooseLodModelCandidates(base, levelIdx, lodModels, assets);
+	if (cands.empty())
+		return std::nullopt;
+	return std::move(cands.front());
 }
 
 bool objectLodCandidate(world::BaseKind k)
@@ -519,40 +542,131 @@ bool MeshCache::needsTilingCap(const std::string& path, uint32_t maxSize)
 	return info.loadable && (info.width > maxSize || info.height > maxSize);
 }
 
+MeshCache::TextureHealth MeshCache::textureHealth(const std::string& path, const std::string& fullModel, std::span<const TextureSwap> swaps)
+{
+	Fnv swapList;
+	for (auto& s : swaps)
+		swapList.str(s.shape).str(s.diffuse).str(s.normal);
+	const std::tuple<std::string, std::string, uint64_t> key{lower(path), lower(fullModel), swaps.empty() ? 0 : swapList.h};
+	{
+		std::lock_guard lock(mutex_);
+		if (auto it = health_.find(key); it != health_.end())
+			return it->second;
+	}
+
+	auto checkList = [&](const std::vector<nif::Mesh>& list) {
+		TextureHealth h;
+		constexpr std::string_view kPbrLodPrefix = "textures\\lodlite\\pbr\\";
+		for (const auto& m : list) {
+			const std::string diffPath = texturesPath(m.material.textures[0]);
+			if (diffPath.empty())
+				continue;
+			bool ok = false;
+			if (diffPath.starts_with(kPbrLodPrefix)) {
+				const std::string src = "textures\\pbr\\" + diffPath.substr(kPbrLodPrefix.size());
+				ok = assets_.stamp(src) != 0 && isLoadableTexture(src);
+			} else if (diffPath.starts_with(kLodliteTextures)) {
+				ok = true;
+			} else {
+				ok = assets_.stamp(diffPath) != 0 && isLoadableTexture(diffPath);
+			}
+			++(ok ? h.valid : h.missing);
+		}
+		return h;
+	};
+
+	TextureHealth result;
+	if (const auto* raw = get(path)) {
+		// Fast path: when no raw shape has a missing/unloadable diffuse and there are no MODS swaps,
+		// dressing cannot turn a valid raw texture into a missing one (except when the full model
+		// itself is missing a texture, which AutoLod cannot fix). Avoids parsing full NIFs on clean models.
+		const TextureHealth rawHealth = checkList(*raw);
+		if (swaps.empty() && rawHealth.missing == 0) {
+			result = rawHealth;
+		} else if (const auto* parts = dressed(path, fullModel, swaps)) {
+			result = checkList(*parts);
+		}
+	}
+	std::lock_guard lock(mutex_);
+	return health_.try_emplace(key, result).first->second;
+}
+
 bool MeshCache::hasMissingDiffuse(const std::string& path, const std::string& fullModel, std::span<const TextureSwap> swaps)
 {
-	const auto* parts = dressed(path, fullModel, swaps);
-	if (!parts)
+	if (!get(path))
 		return true;
-	for (const auto& m : *parts) {
-		const std::string diffPath = texturesPath(m.material.textures[0]);
-		if (diffPath.empty() || diffPath.starts_with(kLodliteTextures))
-			continue;
-		if (!assets_.stamp(diffPath) || !isLoadableTexture(diffPath))
-			return true;
-	}
-	return false;
+	return textureHealth(path, fullModel, swaps).missing > 0;
 }
 
 std::optional<LodModelChoice> refLodModel(const world::BaseObject& base, float scale, int level, const LodModelIndex* lodModels,
-	const vfs::AssetSource& assets, MeshCache& meshes, const AutoLodConfig* autoLod)
+	const vfs::AssetSource& assets, MeshCache& meshes, const AutoLodConfig* autoLod, std::span<const TextureSwap> swaps)
 {
 	const int li = lodLevelIndex(level);
-	auto choice = chooseLodModel(base, li, lodModels, assets);
-	if (!choice) {
+	auto candidates = chooseLodModelCandidates(base, li, lodModels, assets);
+	if (candidates.empty()) {
 		// Only objects no mod gives any LOD model: a set that stops at a level was cut there on purpose.
 		if (autoLod && autoLod->enabled && autoLodCandidate(base)) {
 			for (int l = 0; l < 4; ++l)
 				if (l != li && chooseLodModel(base, l, lodModels, assets))
 					return std::nullopt;
-			return LodModelChoice{autoLodPath(base.model, li), "generated", true};
+			return LodModelChoice{autoLodPath(base.model, li), "generated", true, false};
 		}
 		return std::nullopt;
 	}
-	if (li > 0 && meshes.size(choice->path) * scale >= kSkylineSize)
-		if (auto finer = chooseLodModel(base, li - 1, lodModels, assets))
-			return finer;
-	return choice;
+
+	auto pickClean = [&](int targetLi, std::optional<LodModelChoice>* bestPartial, MeshCache::TextureHealth* bestPartialHealth) -> std::optional<LodModelChoice> {
+		auto cands = targetLi == li ? candidates : chooseLodModelCandidates(base, targetLi, lodModels, assets);
+		for (auto& cand : cands) {
+			if (!meshes.get(cand.path))
+				continue;
+			const auto h = meshes.textureHealth(cand.path, base.model, swaps);
+			if (h.missing == 0)
+				return cand;
+			if (bestPartial && bestPartialHealth) {
+				const bool better = !*bestPartial || (h.valid > 0 && bestPartialHealth->valid == 0) ||
+					((h.valid > 0) == (bestPartialHealth->valid > 0) && h.missing < bestPartialHealth->missing);
+				if (better) {
+					*bestPartial = cand;
+					*bestPartialHealth = h;
+				}
+			}
+		}
+		return std::nullopt;
+	};
+
+	std::optional<LodModelChoice> bestPartial;
+	MeshCache::TextureHealth bestPartialHealth;
+	if (auto clean = pickClean(li, &bestPartial, &bestPartialHealth)) {
+		if (li > 0 && meshes.size(clean->path) * scale >= kSkylineSize)
+			if (auto finer = pickClean(li - 1, nullptr, nullptr))
+				return finer;
+		return clean;
+	}
+	if (!bestPartial) {
+		// Every shipped LOD candidate (e.g. an optional FOMOD LOD mesh referenced by STAT MNAM)
+		// is missing or unreadable on disk: fall back to AutoLod (or tree billboard impostor)
+		// when the full model is present and usable, reporting MissingModel only if that fails too.
+		if (base.kind == world::BaseKind::Tree && !base.model.empty())
+			return std::nullopt;
+		if (autoLod && autoLod->enabled && autoLodCandidate(base)) {
+			const std::string autoPath = autoLodPath(base.model, li);
+			if (meshes.get(autoPath))
+				return LodModelChoice{autoPath, "generated (missing LOD model)", true, true};
+		}
+		return candidates.front();
+	}
+
+	// Every shipped _lod candidate at this level names at least one missing/unloadable diffuse
+	// texture (e.g. TexGen-only textures like hppstonewall01mixlod.dds or dwemwayshrinelod.dds).
+	if (base.kind == world::BaseKind::Tree && !base.model.empty())
+		return std::nullopt;  // fall back to lodlite's baked tree billboard impostor
+	if (autoLod && autoLod->enabled && autoLodCandidate(base)) {
+		const std::string autoPath = autoLodPath(base.model, li);
+		const auto autoHealth = meshes.textureHealth(autoPath, base.model, swaps);
+		if (autoHealth.valid > 0 && autoHealth.missing < bestPartialHealth.missing)
+			return LodModelChoice{autoPath, "generated (missing LOD texture)", true, true};
+	}
+	return bestPartial;
 }
 
 std::vector<ChunkRef> worldRefs(const world::Worldspace* world, const std::vector<ChildWorldLod>& merged)
@@ -800,10 +914,13 @@ std::optional<RefOutcome> classifyRef(const ChunkRequest& req, const ChunkRef& c
 	const bool large = req.level == 4 && world == req.world && (req.largeRefs ? *req.largeRefs : req.world->largeRefs).contains(id);
 	RefOutcome o{id, r, &base, world, K::Built, large};
 	bool generated = false;
-	if (auto c = refLodModel(base, r->scale, req.level, req.lodModels, *req.assets, meshes, req.autoLod)) {
+	bool brokenLodFallback = false;
+	const auto swaps = textureSwaps(*req.model, base);
+	if (auto c = refLodModel(base, r->scale, req.level, req.lodModels, *req.assets, meshes, req.autoLod, swaps)) {
 		o.model = std::move(c->path);
 		o.source = c->source;
 		generated = c->generated;
+		brokenLodFallback = c->brokenLodFallback;
 	}
 	if (r->flags & esp::RecFlag::Deleted) o.kind = K::Deleted;
 	else if (r->startsDisabled) o.kind = K::Disabled;
@@ -813,18 +930,11 @@ std::optional<RefOutcome> classifyRef(const ChunkRequest& req, const ChunkRef& c
 	else if (world != req.world && twins.contains(r)) o.kind = K::Duplicate;
 	else if (o.model.empty() && base.kind == world::BaseKind::Tree && !base.model.empty()) o.kind = K::Tree;
 	else if (o.model.empty()) o.kind = K::NoLodModel;
-	else if (generated && (!meshes.get(o.model) || meshes.size(o.model) * r->scale < req.autoLod->minSize[lodLevelIndex(req.level)])) {
+	else if (generated && (!meshes.get(o.model) || (!brokenLodFallback && meshes.size(o.model) * r->scale < req.autoLod->minSize[lodLevelIndex(req.level)]))) {
 		o.kind = K::NoLodModel;  // nothing solid to simplify, over budget, or too small to show at this level
 		o.model.clear();
 	}
 	else if (!meshes.get(o.model)) o.kind = K::MissingModel;
-	else if (base.kind == world::BaseKind::Tree && !generated && !base.model.empty() &&
-		meshes.hasMissingDiffuse(o.model, base.model, textureSwaps(*req.model, base))) {
-		// Shipped hybrid/3D tree _lod mesh expects a TexGen-only billboard texture not present in VFS:
-		// fall back to lodlite's baked tree impostor instead of drawing solid purple cards.
-		o.kind = K::Tree;
-		o.model.clear();
-	}
 	else if (isRockClutter(base) && meshes.size(o.model) * r->scale < kMinClutterSize) o.kind = K::SmallClutter;
 	return o;
 }
@@ -957,25 +1067,54 @@ std::vector<nif::LodShape> buildObjectChunk(const ChunkRequest& req, MeshCache& 
 			if (req.atlas)
 				if (const auto sh = atlasUvShift(m); sh && (placed = req.atlas->find(atlasKey(m.material, pass))))
 					shift = *sh;
-			// Guard against unloadable raw DDS formats (e.g. BC6H HDR or corrupt headers) on
-			// non-atlased shapes: Skyrim SE crashes or corrupts when sampling them directly.
-			// Rewrite > 512px tiling textures to their mip-sliced copies when prepared.
+			// Guard against missing/unloadable diffuse textures and failed generated PBR/TexGen
+			// copies on non-atlased shapes so broken paths never produce purple LOD geometry or
+			// CTDs; also clear missing/unloadable normals so they receive flat_n.dds.
 			std::string rawDiffuse = m.material.textures[0];
 			std::string rawNormal = m.material.textures[1];
 			if (!placed) {
-				const std::string diffPath = texturesPath(rawDiffuse);
+				std::string diffPath = texturesPath(rawDiffuse);
 				if (diffPath.empty())
 					continue;  // empty diffuse leaves BSLightingShaderMaterial::diffuseTexture null (CTD in BSUtilityShader depth pass)
-				if (!diffPath.starts_with(kLodliteTextures) && req.assets && req.assets->stamp(diffPath) &&
-					!meshes.isLoadableTexture(diffPath)) {
-					++st.missingTextures[diffPath + " (unloadable DDS)"];
-					continue;
+				if (diffPath.starts_with(kLodliteTextures) && req.generatedTextures && !req.generatedTextures->contains(diffPath)) {
+					constexpr std::string_view kPbrPrefix = "textures\\lodlite\\pbr\\";
+					constexpr std::string_view kTexGenPbrPrefix = "textures\\lodlite\\texgen\\pbr\\";
+					constexpr std::string_view kTexGenPrefix = "textures\\lodlite\\texgen\\";
+					std::string fallback;
+					if (diffPath.starts_with(kPbrPrefix))
+						fallback = "textures\\pbr\\" + diffPath.substr(kPbrPrefix.size());
+					else if (diffPath.starts_with(kTexGenPbrPrefix))
+						fallback = "textures\\" + diffPath.substr(kTexGenPbrPrefix.size());
+					else if (diffPath.starts_with(kTexGenPrefix))
+						fallback = "textures\\" + diffPath.substr(kTexGenPrefix.size());
+					if (!fallback.empty() && req.assets && req.assets->stamp(fallback) && meshes.isLoadableTexture(fallback)) {
+						rawDiffuse = fallback;
+						diffPath = fallback;
+						if (texturesPath(rawNormal).starts_with(kTexGenPrefix))
+							rawNormal.clear();
+					} else {
+						++st.missingTextures[diffPath + " (generation failed)"];
+						continue;
+					}
+				}
+				if (!diffPath.starts_with(kLodliteTextures) && req.assets) {
+					if (!req.assets->stamp(diffPath)) {
+						++st.missingTextures[diffPath];
+						continue;  // missing diffuse would draw neon purple in game
+					}
+					if (!meshes.isLoadableTexture(diffPath)) {
+						++st.missingTextures[diffPath + " (unloadable DDS)"];
+						continue;
+					}
 				}
 				if (req.tilingTextures && req.tilingTextures->contains(diffPath))
 					rawDiffuse = tilingLodTexturePath(diffPath);
 				const std::string normPath = texturesPath(rawNormal);
-				if (!normPath.empty() && !normPath.starts_with(kLodliteTextures) && req.assets && req.assets->stamp(normPath) &&
-					!meshes.isLoadableTexture(normPath)) {
+				if (!normPath.empty() && normPath.starts_with("textures\\lodlite\\texgen\\") && req.generatedTextures &&
+					!req.generatedTextures->contains(diffPath)) {
+					rawNormal.clear();
+				} else if (!normPath.empty() && !normPath.starts_with(kLodliteTextures) && req.assets &&
+					(!req.assets->stamp(normPath) || !meshes.isLoadableTexture(normPath))) {
 					rawNormal.clear();
 				} else if (req.tilingTextures && req.tilingTextures->contains(normPath)) {
 					rawNormal = tilingLodTexturePath(normPath);

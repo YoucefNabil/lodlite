@@ -71,7 +71,7 @@ struct LevelStats {
 struct WorldLodStats {
 	std::map<int, LevelStats> levels;
 	size_t treeModels = 0, atlasModels = 0;
-	uint32_t atlasWidth = 0, atlasHeight = 0;
+	uint32_t atlasPages = 0, atlasWidth = 0, atlasHeight = 0;
 	bool atlasWritten = false;
 	std::map<std::string, size_t> missingModels;  // LOD model files that could not be read -> refs
 	std::map<std::string, size_t> missingTextures;  // textures no mod or archive has -> parts naming them (ChunkStats)
@@ -94,7 +94,7 @@ struct WorldLodStats {
 
 // Data-relative locations of the outputs.
 std::string objectChunkPath(std::string_view worldEditorId, int level, int x, int y);
-std::string treeAtlasPath(std::string_view worldEditorId);
+std::string treeAtlasPath(std::string_view worldEditorId, uint32_t page = 0);
 std::string manifestPath(std::string_view worldEditorId);
 // meshes\terrain\<world>\trees\<World>.lst: the engine's tree-LOD type list (.btt tree LOD).
 // Tree LOD lives in the object chunks, so buildWorldLod writes an empty list (count 0)

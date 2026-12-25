@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LodLite VERSION 0.7.3 LANGUAGES CXX)
+project(LodLite VERSION 0.7.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,7 +43,7 @@ target_link_libraries(lodlite_nif PRIVATE nifly)
 # files. Sees only the plain NIF types, not nifly.
 add_library(lodlite_render STATIC src/render/Gpu.cpp src/render/ViewBaker.cpp src/render/CrownShade.cpp src/render/ImageOps.cpp
 	src/render/LinearImage.cpp src/render/ImageIo.cpp src/render/AlphaCoverage.cpp)
-target_include_directories(lodlite_render PUBLIC src/render)
+target_include_directories(lodlite_render PUBLIC src/render PRIVATE src/core)
 target_compile_definitions(lodlite_render PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(lodlite_render PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(lodlite_render PUBLIC lodlite_nif PRIVATE Microsoft::DirectXTex d3d11 dxgi d3dcompiler ole32)

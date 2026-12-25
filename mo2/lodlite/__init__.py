@@ -80,7 +80,7 @@ class Lodlite(mobase.IPluginTool):
         return "Updates lodlite's distant LOD from the load order before the game starts (and from the Tools menu)."
 
     def version(self) -> mobase.VersionInfo:
-        return mobase.VersionInfo(0, 7, 3, mobase.ReleaseType.ALPHA)
+        return mobase.VersionInfo(0, 7, 4, mobase.ReleaseType.ALPHA)
 
     def displayName(self) -> str:
         return "lodlite: Update LOD"
@@ -269,7 +269,14 @@ class Lodlite(mobase.IPluginTool):
         try:
             prof = self._org.profile()
             if prof is not None and hasattr(prof, "absoluteIniFilePath"):
-                skyrim_ini = prof.absoluteIniFilePath("Skyrim.ini")
+                ini_name = "Skyrim.ini"
+                if game is not None and hasattr(game, "iniFiles"):
+                    ini_files = list(game.iniFiles() or [])
+                    if ini_files:
+                        ini_name = Path(ini_files[0]).name
+                skyrim_ini = prof.absoluteIniFilePath(ini_name)
+                if not skyrim_ini and ini_name.lower() != "skyrim.ini":
+                    skyrim_ini = prof.absoluteIniFilePath("Skyrim.ini")
                 if skyrim_ini:
                     args += ["--skyrim-ini", skyrim_ini]
         except Exception:

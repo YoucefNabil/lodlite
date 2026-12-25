@@ -52,6 +52,9 @@ namespace {
 	// The whole-build check's own version: bumped for a code change the inputs key cannot see but
 	// whose chunk hashes already single out the chunks it changes, so the next run does the chunk
 	// check once and rebuilds only those (kBuildVersion would rebuild every chunk).
+	// 17: AutoLod/Tree fallback when shipped/MNAM LOD file is missing on disk, _lodN without underscore, BOS OR filter handling, and 0-cell occlusion manifest tracking;
+	// 16: multi-page 4096x4096 tree atlas (replaces single 8192x8192 / downscaled tree atlas) + Windows long-path file reads;
+	// 15: geometry-matched CRC lookup, universal missing-diffuse LOD fallback (plain _lod -> AutoLod/Tree), PBR/TexGen ready-set guard, and non-atlased missing diffuse/normal safety net;
 	// 14: OBND-backed ParentTwins & ParentLodStandIns deduplication + drop empty-diffuse LOD shapes (prevents null diffuseTexture CTD);
 	// 13: skip cross-cell BOS posA teleports (>2 cells XY or upward Z) and mismatched-cell non-persistent refs in MidRing/DynamicLod;
 	// 12: zero-plugin conservative TVDT occlusion file (lodlite\<world>.tvdt) built alongside world LOD;
@@ -66,7 +69,7 @@ namespace {
 	// 3: dynamic LOD clutter filter tightened (sky clouds, fog, river rapids, lanterns, grain mills);
 	// 2: chunk hash covers the auto-LOD settings of generated models (outputs built while it did not
 	// kept chunks whose generated models changed); 1: alternate textures (MODS) on LOD shapes.
-	constexpr uint64_t kInputsVersion = 14;
+	constexpr uint64_t kInputsVersion = 17;
 	// Bump when the same inputs would produce different chunk files (builder or writer
 	// changes): every chunk is then rebuilt once.
 	constexpr uint64_t kBuildVersion = 32;  // 32: LOD4-only -LargeRef shapes + 512px mip-sliced tiling LOD textures and 512px PBR LOD cap; 31: dynamic/animated/quest-switched refs promoted to lodlite\<world>.dynamic and excluded from static chunks; 30: shapes with no normal map get textures\lodlite\flat_n.dds; 29: chunk hash covers the terrain each clipped ref reaches (was the chunk + 3 cells); 28: atlas keys planned after clipping (no slot for a part clipped away); 27: objsnowHD of 26 reverted; 25: ground-blend skirts left out (groundBlendShape); 24: objects with no LOD model get one simplified from the full model (AutoLod); 23: models drawn as the game does (skinned shapes posed, active NiSwitchNode child only); 22: -LargeRef shapes hold the mid ring (MidRing: RNAM of every plugin); 21: large refs overridden by a non-master plugin are not large; 20: object LOD atlas; 19: refs ordered and hashed by FormKey, dress inputs hashed; 18: large-ref extra data named DOLRED; 17: TexGen-rule LOD textures stitched by lodlite; 16: snow / ash cover shapes; 15: small rock clutter left out; 13: ground clip depth 16 (was 128); 12: and under the water; 11: triangles under the terrain clipped; 10: LOD-only textures follow the PBR patcher (9: stand-in models get a BSFadeNode root)
@@ -91,7 +94,9 @@ namespace {
 	};
 	struct Manifest {
 		uint64_t atlas = 0;        // tree atlas hash
+		uint32_t atlasPages = 0;   // number of tree atlas pages (0 when no tree atlas)
 		uint64_t objectAtlas = 0;  // ObjectAtlas::generation the slot ids belong to
+		int64_t occlusionCells = -1;  // -1: legacy manifest (require .tvdt); 0: world has no occlusion cells
 		std::map<ChunkKey, ManifestEntry> chunks;
 	};
 
@@ -140,8 +145,16 @@ namespace {
 				s >> std::hex >> m.atlas;
 				continue;
 			}
+			if (tag == "atlaspages") {
+				s >> m.atlasPages;
+				continue;
+			}
 			if (tag == "objatlas") {
 				s >> std::hex >> m.objectAtlas;
+				continue;
+			}
+			if (tag == "occlusion") {
+				s >> m.occlusionCells;
 				continue;
 			}
 			ChunkKey k{};
@@ -164,12 +177,16 @@ namespace {
 				m.chunks[k] = std::move(e);
 			}
 		}
+		if (m.atlas && m.atlasPages == 0)
+			m.atlasPages = 1;  // manifests written before multi-page tree atlases
 		return m;
 	}
 
 	void saveManifest(const fs::path& p, const Manifest& m)
 	{
-		std::string text = std::format("atlas {:016x}\nobjatlas {:016x}\n", m.atlas, m.objectAtlas);
+		std::string text = std::format("atlas {:016x}\natlaspages {}\nobjatlas {:016x}\n", m.atlas, m.atlasPages, m.objectAtlas);
+		if (m.occlusionCells >= 0)
+			std::format_to(std::back_inserter(text), "occlusion {}\n", m.occlusionCells);
 		std::map<std::string, uint32_t> number;
 		for (auto& [k, e] : m.chunks)
 			if (e.textures)
@@ -230,7 +247,10 @@ namespace {
 	}
 }
 
-std::string treeAtlasPath(std::string_view world) { return std::format("textures\\lodlite\\trees\\{}.dds", vfs::normalizePath(world)); }
+std::string treeAtlasPath(std::string_view world, uint32_t page)
+{
+	return treeAtlasPagePath(std::format("textures\\lodlite\\trees\\{}.dds", vfs::normalizePath(world)), page, false);
+}
 
 std::string manifestPath(std::string_view world) { return std::format("lodlite\\{}{}", vfs::normalizePath(world), kManifestSuffix); }
 
@@ -380,11 +400,13 @@ size_t removeWorldLod(const fs::path& out, std::string_view world)
 	for (const std::string& f : {manifestPath(world), inputsPath(world), depsPath(world), ringListPath(world), dynamicListPath(world), standInListPath(world), tvdtFilePath(world), objectAtlasStatePath(world), treeAtlasPath(world),
 			 treeAtlasPath(world).substr(0, treeAtlasPath(world).size() - 4) + "_n.dds"})
 		n += fs::remove(pathBelow(out, f), ec) ? 1 : 0;
-	const std::string prefix = w + ".";  // textures\lodlite\atlas\<world>.<page>[_n].dds
-	for (auto& e : fs::directory_iterator(pathBelow(out, "textures\\lodlite\\atlas"), ec)) {
-		const std::string name = lower(pathU8(e.path().filename()));
-		if (name.starts_with(prefix))
-			n += fs::remove(e.path(), ec) ? 1 : 0;
+	const std::string prefix = w + ".";  // textures\lodlite\{atlas,trees}\<world>.<page>[_n].dds
+	for (const char* dir : {"textures\\lodlite\\atlas", "textures\\lodlite\\trees"}) {
+		for (auto& e : fs::directory_iterator(pathBelow(out, dir), ec)) {
+			const std::string name = lower(pathU8(e.path().filename()));
+			if (name.starts_with(prefix))
+				n += fs::remove(e.path(), ec) ? 1 : 0;
+		}
 	}
 	return n;
 }
@@ -481,8 +503,14 @@ std::string worldLodRebuildReason(const fs::path& out, std::string_view world, u
 		if (!e.empty && !fs::exists(pathBelow(out, objectChunkPath(world, k.level, k.x, k.y)), ec))
 			return "missing chunk " + chunkFileName(world, k.level, k.x, k.y);
 	}
-	if (m.atlas && !fs::exists(pathBelow(out, treeAtlasPath(world)), ec))
-		return "missing tree atlas";
+	if (m.atlas) {
+		const std::string base = treeAtlasPath(world);
+		const uint32_t pages = std::max(1u, m.atlasPages);
+		for (uint32_t pi = 0; pi < pages; ++pi)
+			if (!fs::exists(pathBelow(out, treeAtlasPagePath(base, pi, false)), ec) ||
+				!fs::exists(pathBelow(out, treeAtlasPagePath(base, pi, true)), ec))
+				return "missing tree atlas";
+	}
 	if (!terrainLodPresent(out, world))
 		return "missing terrain LOD files";
 	if (check.sharedOutputsReason) {
@@ -497,7 +525,7 @@ std::string worldLodRebuildReason(const fs::path& out, std::string_view world, u
 		return "missing ring list";
 	if (!dynamicListCurrent(out, world))
 		return "missing dynamic list";
-	if (assets) {
+	if (assets && m.occlusionCells != 0) {
 		if (const auto ls = readLodSettings(*assets, world); ls && !tvdtFileCurrent(out, world, *ls))
 			return "missing occlusion data";
 	}
@@ -663,23 +691,22 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		}
 		stats.treeModels = treeScale.size();
 		stats.atlasModels = used.size();
-		for (uint32_t width : {4096u, 8192u}) {
-			try {
-				atlas = TreeAtlas::pack(used, width, 8192, width == 8192u);
-				break;
-			} catch (const std::exception& e) {
-				say(std::format("tree atlas {} wide: {}", width, e.what()));
+		atlas = TreeAtlas::pack(used);
+		if (atlas->pageCount() > 0) {
+			Fnv h;
+			h.add(atlas->pageCount());
+			for (uint32_t pi = 0; pi < atlas->pageCount(); ++pi) {
+				h.add(atlas->width(pi)).add(atlas->height(pi));
+				stats.atlasWidth = std::max(stats.atlasWidth, atlas->width(pi));
+				stats.atlasHeight = std::max(stats.atlasHeight, atlas->height(pi));
 			}
+			for (auto* imp : used) {
+				const auto p = atlas->page(*imp);
+				h.add(p ? *p : UINT32_MAX).add(imp->key);
+			}
+			atlasHash = h.h;
+			stats.atlasPages = atlas->pageCount();
 		}
-		if (!atlas)
-			throw std::runtime_error("tree atlas: the impostors do not fit in 8192x8192");
-		Fnv h;
-		h.add(atlas->width()).add(atlas->height());
-		for (auto* imp : used)
-			h.add(imp->key);
-		atlasHash = h.h;
-		stats.atlasWidth = atlas->width();
-		stats.atlasHeight = atlas->height();
 	}
 	stats.treeSeconds = secondsSince(t);
 
@@ -692,10 +719,17 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	if (atlas) {
 		const fs::path atlasFile = pathBelow(in.out, style.diffuse);
 		std::error_code ec;
-		if (old.atlas != atlasHash || !fs::exists(atlasFile, ec)) {
+		bool allPagesPresent = true;
+		for (uint32_t pi = 0; pi < atlas->pageCount(); ++pi)
+			if (!fs::exists(pathBelow(in.out, treeAtlasPagePath(style.diffuse, pi, false)), ec) ||
+				!fs::exists(pathBelow(in.out, treeAtlasPagePath(style.diffuse, pi, true)), ec)) {
+				allPagesPresent = false;
+				break;
+			}
+		if (old.atlas != atlasHash || old.atlasPages != atlas->pageCount() || !allPagesPresent) {
 			clearInputsMark();
 			atlas->write(atlasFile, in.gpu);
-			stats.atlasWritten = true;
+			stats.atlasWritten = atlas->pageCount() > 0;
 		}
 		const fs::path listFile = pathBelow(in.out, treeListPath(world->editorId));
 		if (!fs::exists(listFile, ec)) {
@@ -758,6 +792,16 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			materials.hashInputs(d, *lod);
 			if (std::ranges::any_of(*lod, [](const nif::Mesh& m) { return m.material.textures[0].empty(); }))
 				d.add(uint8_t{1});  // rebuild only chunks whose models had an untextured empty-diffuse part
+			const bool hasBrokenTex = std::ranges::any_of(*lod, [&](const nif::Mesh& m) {
+				for (const auto& t : {m.material.textures[0], m.material.textures[1]}) {
+					const std::string p = texturesPath(t);
+					if (!p.empty() && !p.starts_with(kLodliteTextures) && (!in.assets->stamp(p) || !meshes.isLoadableTexture(p)))
+						return true;
+				}
+				return false;
+			});
+			if (hasBrokenTex)
+				d.add(uint8_t{2});  // rebuild only chunks whose models had a missing or unloadable diffuse/normal texture
 		}
 		std::lock_guard lock(stampMutex);
 		return dressInputs.try_emplace(lodModel, d.h).first->second;
@@ -782,15 +826,13 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			h.add(base.kind).str(base.model).str(base.lod[levelIdx]).add(static_cast<int>(covers.of(base)));
 			for (const auto& m : base.earlierModels)
 				h.str(m);
-			auto c = refLodModel(base, r->scale, j.key.level, in.lodModels, *in.assets, meshes, &cfg.autoLod);
-			if (c && !c->generated && base.kind == world::BaseKind::Tree && !base.model.empty() &&
-				meshes.hasMissingDiffuse(c->path, base.model, textureSwaps(model, base)))
-				c.reset();
+			const auto swaps = textureSwaps(model, base);
+			auto c = refLodModel(base, r->scale, j.key.level, in.lodModels, *in.assets, meshes, &cfg.autoLod, swaps);
 			if (c) {
 				const std::string path = meshesPath(c->path);
 				h.str(path).add(stampOf(path)).add(dressInputsOf(c->path));
 				if (c->generated)  // simplified with these settings (budgets, errors)
-					h.add(autoLodKey);
+					h.add(autoLodKey).add(c->brokenLodFallback);
 				if (in.terrain && w == world)  // clipped against the terrain wherever its parts reach
 					addClipCells(clipCells, *in.terrain, r->pos, meshes.reach(c->path) * r->scale);
 				if (!base.model.empty()) {  // its textures and vertex colours dress the LOD model
@@ -798,7 +840,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 					if (in.pbr)  // and PGLite's configs change those textures without touching the file
 						h.add(materials.fullModelKey(base.model));
 					if (!base.alternates.empty())  // and so do its alternate textures (none: hash as before)
-						h.add(materials.swapsKey(base.model, textureSwaps(model, base)));
+						h.add(materials.swapsKey(base.model, swaps));
 				}
 			}
 			else if (base.kind == world::BaseKind::Tree && in.impostors) {
@@ -831,7 +873,8 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		return e.slots.empty() || (slotIdsValid && std::ranges::all_of(e.slots, [&](uint32_t id) { return objectAtlas.live(id); }));
 	};
 	auto chunkFile = [&](const ChunkKey& k) { return pathBelow(in.out, objectChunkPath(world->editorId, k.level, k.x, k.y)); };
-	auto request = [&](const Job& j, const ObjectAtlas* objects, const std::unordered_set<std::string>* tiling = nullptr) {
+	auto request = [&](const Job& j, const ObjectAtlas* objects, const std::unordered_set<std::string>* tiling = nullptr,
+		const std::unordered_set<std::string>* generated = nullptr) {
 		ChunkRequest req{&model, world, merged, in.lodModels, in.assets, j.key.level, j.key.x, j.key.y, cfg.rotation, j.refs, in.terrain, &covers};
 		req.twins = parentTwins ? &*parentTwins : nullptr;
 		req.atlas = objects;
@@ -839,6 +882,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		req.autoLod = &cfg.autoLod;
 		req.dynamicRefs = dynExcl;
 		req.tilingTextures = tiling;
+		req.generatedTextures = generated;
 		return req;
 	};
 	stats.threads = threadCount(cfg.threads);
@@ -908,6 +952,8 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	if (in.texGen)
 		stats.texGenTextures = writeTexGenTextures(materials.texGenTextures(&plannedTextures), *in.texGen, *in.assets, in.out, in.gpu, pbrTone);
 	stats.tilingTextures = writeTilingLodTextures(plannedTilingSources, *in.assets, in.out, in.gpu, stats.threads);
+	std::unordered_set<std::string> generatedReady = stats.pbrTextures.ready;
+	generatedReady.insert(stats.texGenTextures.ready.begin(), stats.texGenTextures.ready.end());
 	writeFlatNormalTexture(in.out);
 	stats.textureSeconds = secondsSince(tPhase);
 
@@ -944,7 +990,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		fresh.textures = std::move(j.result.textures);  // planned in step 2
 		j.result = std::move(fresh);
 		ChunkStats st;
-		auto shapes = buildObjectChunk(request(j, &objectAtlas, &stats.tilingTextures.ready), meshes, &st);
+		auto shapes = buildObjectChunk(request(j, &objectAtlas, &stats.tilingTextures.ready, &generatedReady), meshes, &st);
 		j.result.slots.assign(st.atlasSlots.begin(), st.atlasSlots.end());
 		const bool standIns = j.key.level == 4 && parentStandIns;
 		std::vector<nif::LodShape> childShapes;
@@ -996,6 +1042,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	// --- manifest, stats, files of chunks that are gone
 	Manifest now;
 	now.atlas = atlas ? atlasHash : old.atlas;  // no billboards this run: the atlas file is left as it was
+	now.atlasPages = atlas ? atlas->pageCount() : old.atlasPages;
 	now.objectAtlas = objectAtlas.generation();
 	for (auto& j : jobs) {
 		now.chunks[j.key] = j.result;
@@ -1046,7 +1093,6 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		}
 	if (stale)
 		say(std::format("{}: {} chunks of the levels this run skips are stale (their atlas slots or tree atlas changed); build those levels", world->editorId, stale));
-	saveManifest(manifestFile, now);
 	if (const auto skirts = meshes.groundBlendModels(); !skirts.empty()) {
 		size_t shapes = 0;
 		std::string names;
@@ -1079,6 +1125,8 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	} else {
 		removeTvdtFile(in.out, world->editorId);
 	}
+	now.occlusionCells = static_cast<int64_t>(stats.occlusion.cells);
+	saveManifest(manifestFile, now);
 	stats.chunkSeconds = secondsSince(t) - stats.textureSeconds - stats.atlasSeconds;
 	stats.totalSeconds = secondsSince(tStart);
 	return stats;
