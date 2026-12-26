@@ -177,6 +177,13 @@ namespace lodlite::lod
 				cells_.erase(it);  // its queued jobs are skipped via Live()
 			}
 
+			void SetMapOpen(bool a_open)
+			{
+				mapOpen_ = a_open;
+				if (root_)
+					root_->SetAppCulled(a_open);
+			}
+
 		private:
 			struct Cell
 			{
@@ -263,10 +270,13 @@ namespace lodlite::lod
 					root_->SetAt(3, modelsRoot_.get());
 				}
 				if (root_->parent != objRoot) {
+					root_->SetAppCulled(mapOpen_);
 					objRoot->AttachChild(root_.get(), false);
 					RE::NiUpdateData update{};
 					root_->Update(update);
 					logger::info("ring: root attached under the object root");
+				} else if (root_->GetAppCulled() != mapOpen_) {
+					root_->SetAppCulled(mapOpen_);
 				}
 				return modelsRoot_.get();
 			}
@@ -338,6 +348,12 @@ namespace lodlite::lod
 				if (!Root())
 					return;
 
+				if (auto* ui = RE::UI::GetSingleton()) {
+					const bool open = ui->IsMenuOpen(RE::MapMenu::MENU_NAME);
+					if (open != mapOpen_)
+						SetMapOpen(open);
+				}
+
 				const bool doCull = (now - lastCull_) >= kCullEvery;
 				if (doCull)
 					lastCull_ = now;
@@ -397,6 +413,7 @@ namespace lodlite::lod
 			std::uint32_t generation_ = 0;
 			RE::NiPointer<RE::NiNode> root_, modelsRoot_;  // main thread only
 			Clock::time_point lastCull_{};    // main thread only
+			bool mapOpen_ = false;            // main thread only
 			struct Stats
 			{
 				Clock::time_point since;
@@ -407,12 +424,20 @@ namespace lodlite::lod
 			std::unordered_set<std::string> unloadable_;  // under stateMutex_: warned models
 			ThreadLog enterThread_{ "cell entering" }, leaveThread_{ "cell left" }, tickThread_{ "tick" };
 		};
+		Ring* s_ring = nullptr;
 	}
 
 	engine::LargeRefListener* MidRingListener()
 	{
 		// Never destroyed: callbacks stay registered until the process exits.
-		static auto* ring = new Ring();
-		return ring;
+		if (!s_ring)
+			s_ring = new Ring();
+		return s_ring;
+	}
+
+	void SetMidRingMapOpen(bool a_open)
+	{
+		if (s_ring)
+			s_ring->SetMapOpen(a_open);
 	}
 }

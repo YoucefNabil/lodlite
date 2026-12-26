@@ -83,10 +83,21 @@ namespace lodlite::lod
 			}
 		}
 
-		// Clones a model from BSModelDB, keeps its BSFadeNode root flagged kIgnoreFade so shapes
-		// reading fade from the root never crash or fade out, and drops Havok collision objects.
-		RE::NiPointer<RE::NiNode> LoadCopy(const std::string& a_model)
+		bool isOrderedNode(const RE::NiAVObject* a_obj)
 		{
+			for (const auto* r = a_obj->GetRTTI(); r; r = r->GetBaseRTTI()) {
+				if (const char* name = r->GetName(); name && std::strcmp(name, "BSOrderedNode") == 0)
+					return true;
+			}
+			return false;
+		}
+
+		// Clones a model from BSModelDB, keeps its BSFadeNode root flagged kIgnoreFade so shapes
+		// reading fade from the root never crash or fade out, drops Havok collision objects, and
+		// counts BSOrderedNode instances (each consumes one of Skyrim's 512 alpha-group slots).
+		RE::NiPointer<RE::NiNode> LoadCopy(const std::string& a_model, std::uint32_t& a_orderedNodes)
+		{
+			a_orderedNodes = 0;
 			RE::NiPointer<RE::NiNode> loaded;
 			const RE::BSModelDB::DBTraits::ArgsType args{};
 			if (RE::BSModelDB::Demand(a_model.c_str(), loaded, args) != RE::BSResource::ErrorCode::kNone || !loaded)
@@ -100,8 +111,10 @@ namespace lodlite::lod
 				fade->GetFadeAmount() = 1.0f;
 				fade->GetRuntimeData().currentFade = 1.0f;
 			}
-			RE::BSVisit::TraverseScenegraphObjects(root.get(), [](RE::NiAVObject* o) {
+			RE::BSVisit::TraverseScenegraphObjects(root.get(), [&](RE::NiAVObject* o) {
 				o->collisionObject.reset();
+				if (isOrderedNode(o))
+					++a_orderedNodes;
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
 			return root;
@@ -272,7 +285,7 @@ namespace lodlite::lod
 					const auto t0 = Clock::now();
 					CloneResult res;
 					std::vector<RE::NiSourceTexturePtr> prewarmed;
-					res.node = LoadCopy(job.req.model);
+					res.node = LoadCopy(job.req.model, res.orderedNodes);
 					if (res.node && job.req.base) {
 						if (job.req.applyDirectionalMaterial) {
 							res.material = ApplyDirectionalMaterial(*res.node, job.req.base);

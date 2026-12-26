@@ -106,6 +106,24 @@ namespace
 		}
 		return a_default;
 	}
+
+	// Skyrim's MapMenu hides loaded TESObjectCELL nodes and persistentCell, NOT TES::objRoot.
+	// Hide our TES::objRoot children (DynamicLod and MidRing) synchronously on MenuOpenCloseEvent
+	// before frame 0 of the World Map renders so full-NIF clones (and their BSOrderedNodes) never
+	// draw over map LOD or overflow Skyrim's 512-entry BSBatchRenderer alpha-group pool.
+	class MapMenuWatcher final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+	{
+	public:
+		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event,
+			RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
+		{
+			if (a_event && a_event->menuName == RE::MapMenu::MENU_NAME) {
+				lodlite::lod::SetDynamicLodMapOpen(a_event->opening);
+				lodlite::lod::SetMidRingMapOpen(a_event->opening);
+			}
+			return RE::BSEventNotifyControl::kContinue;
+		}
+	};
 }
 
 SKSEPluginInfo(
@@ -144,6 +162,10 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 			else
 				logger::info("stand-ins: disabled via lodlite.ini");
 			lodlite::lod::InstallDynamicLod();
+			if (auto* ui = RE::UI::GetSingleton()) {
+				static MapMenuWatcher mapWatcher;
+				ui->AddEventSink<RE::MenuOpenCloseEvent>(&mapWatcher);
+			}
 		} else if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame || a_msg->type == SKSE::MessagingInterface::kNewGame) {
 			lodlite::lod::NotifyDynamicLodSaveLoaded();
 		}

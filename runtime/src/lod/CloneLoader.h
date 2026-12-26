@@ -55,6 +55,7 @@ namespace lodlite::lod
 		RE::NiPointer<RE::NiNode> node;  // null when the model failed to load
 		double loadMs = 0.0;
 		std::size_t swappedShapes = 0;
+		std::uint32_t orderedNodes = 0;  // BSOrderedNode count (each claims a slot in Skyrim's 512-entry GeometryGroup pool)
 		DirectionalMaterial material = DirectionalMaterial::kNone;
 	};
 
