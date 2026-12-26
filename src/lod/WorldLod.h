@@ -33,6 +33,7 @@ struct TerrainLodConfig;
 struct WorldLodConfig {
 	AutoLodConfig autoLod;  // generated LOD models for objects that have none
 	std::vector<int> levels{4, 8, 16};
+	std::vector<int> pruneLevels;  // levels whose old chunks/manifest lines are deleted when not in `levels`
 	TreeLodRules treeRules;
 	unsigned threads = 0;  // 0: one per hardware thread
 	RotationConvention rotation;

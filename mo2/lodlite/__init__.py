@@ -80,7 +80,7 @@ class Lodlite(mobase.IPluginTool):
         return "Updates lodlite's distant LOD from the load order before the game starts (and from the Tools menu)."
 
     def version(self) -> mobase.VersionInfo:
-        return mobase.VersionInfo(0, 7, 5, mobase.ReleaseType.ALPHA)
+        return mobase.VersionInfo(0, 7, 6, mobase.ReleaseType.ALPHA)
 
     def displayName(self) -> str:
         return "lodlite: Update LOD"
@@ -102,6 +102,16 @@ class Lodlite(mobase.IPluginTool):
                 "Bake landscape vertex colors (LAND VCLR) into terrain LOD textures (disable if a mod or shader disables landscape vertex colors in game)",
                 True,
             ),
+            mobase.PluginSetting(
+                "map_lod32",
+                "Generate Object LOD 32 (.32.bto) for 3D world map mods (ACMOS / A Quality World Map / uLockedObjectMapLOD=32). Leave off for Flat World Map Framework (FWMF) / paper maps",
+                False,
+            ),
+            mobase.PluginSetting(
+                "exclude_worlds",
+                "Worldspace editor IDs to skip (separated by , or ;), e.g. DLC2SolstheimWorld, WyrmstoothWorld",
+                "",
+            ),
         ]
 
     def _setting(self, key: str):
@@ -112,7 +122,10 @@ class Lodlite(mobase.IPluginTool):
         if isinstance(val, bool):
             return val
         if isinstance(val, str):
-            return val.strip().lower() not in ("0", "false", "no", "off")
+            s = val.strip().lower()
+            if not s:
+                return default
+            return s not in ("0", "false", "no", "off")
         return default if val is None else bool(val)
 
     def _parent(self):
@@ -283,6 +296,11 @@ class Lodlite(mobase.IPluginTool):
             pass
         if not self._bool_setting("terrain_vertex_colors", True):
             args += ["--terrain-vertex-colors", "0"]
+        if self._bool_setting("map_lod32", False):
+            args += ["--map-lod32", "1"]
+        exclude_worlds = str(self._setting("exclude_worlds") or "").strip()
+        if exclude_worlds:
+            args += ["--exclude-worlds", exclude_worlds]
         if force:
             args += ["--force", "1"]
         return self._build(cli, args, out_dir, Path(self._org.basePath()) / "logs" / "lodlite.log", for_launch)

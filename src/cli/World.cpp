@@ -118,7 +118,15 @@ namespace {
 			a(a_args), mo2(openToWrite(a)), files(mo2.plugins(&problems)), names(pluginNames(files)), tPlugins(secondsSince(t0)),
 			assets(mo2, names), tIndex(secondsSince(t0)), texGen(loadTexGen(a, mo2, assets, names)), pbr(lod::PbrPatcher::forPGLite(assets)), bake(treeBakeConfig(a))
 		{
-			cfg.levels = a.levels;
+			if (a.hasLevels) {
+				cfg.levels = a.levels;
+				if (a.mapLod32 && !std::ranges::contains(cfg.levels, 32))
+					cfg.levels.push_back(32);
+			} else {
+				cfg.levels = a.mapLod32 ? std::vector<int>{4, 8, 16, 32} : std::vector<int>{4, 8, 16};
+				if (!a.mapLod32)
+					cfg.pruneLevels = {32};
+			}
 			cfg.threads = a.threads;
 			cfg.atlas.enabled = a.atlas;
 			cfg.largeRefs = a.largeRefs;
@@ -149,15 +157,25 @@ namespace {
 		// otherwise the comma-separated editor IDs given.
 		std::vector<std::string> worlds()
 		{
-			if (a.world != "all")
-				return worldList(a);
-			const uint64_t key = lod::lodWorldsKey(assets, names, pluginKey.key);
+			if (a.world != "all") {
+				auto list = worldList(a);
+				if (!a.excludeWorlds.empty()) {
+					std::erase_if(list, [&](const std::string& w) {
+						if (!std::ranges::contains(a.excludeWorlds, lower(w)))
+							return false;
+						std::println("  not built: {}: excluded by user setting", w);
+						return true;
+					});
+				}
+				return list;
+			}
+			const uint64_t key = lod::lodWorldsKey(assets, names, pluginKey.key, a.excludeWorlds);
 			auto sel = a.force ? std::nullopt : lod::cachedLodWorlds(a.out, key);
 			if (sel && sel->empty())
 				sel.reset();  // never stay stuck on a cached 0-world result; re-check and print skip reasons
 			const bool cached = sel.has_value();
 			if (!cached) {
-				const auto found = lod::lodWorlds(parts().model, assets);
+				const auto found = lod::lodWorlds(parts().model, assets, a.excludeWorlds);
 				for (auto& s : found.skipped)
 					std::println("  not built: {}", s);
 				for (auto& s : found.notes)

@@ -649,7 +649,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			if (!in.settings.covers(c))
 				continue;  // outside the world's LOD tree: never drawn
 			for (int level : cfg.levels)
-				if (in.settings.hasLevel(level)) {
+				if (in.settings.hasLevel(level) && !(level >= 32 && b->second.kind == world::BaseKind::Tree)) {
 					const auto k = in.settings.chunkOf(c, level);
 					buckets[{level, k[0], k[1]}].push_back({id, &r, w});
 				}
@@ -714,8 +714,9 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	t = std::chrono::steady_clock::now();
 	const fs::path manifestFile = pathBelow(in.out, manifestPath(world->editorId));
 	const Manifest old = loadManifest(manifestFile);
-	// Levels this run builds; the chunks of the others stay as they are (files, manifest lines, slots).
+	// Levels this run builds; the chunks of the others stay as they are unless listed in pruneLevels.
 	const auto buildsLevel = [&](int level) { return std::ranges::contains(cfg.levels, level); };
+	const auto prunesLevel = [&](int level) { return std::ranges::contains(cfg.pruneLevels, level); };
 	if (atlas) {
 		const fs::path atlasFile = pathBelow(in.out, style.diffuse);
 		std::error_code ec;
@@ -824,6 +825,8 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			if (w == world && r->isFullLod())
 				h.add(uint8_t{1});
 			h.add(base.kind).str(base.model).str(base.lod[levelIdx]).add(static_cast<int>(covers.of(base)));
+			if (levelIdx == 3)
+				h.str(base.lod[2]);  // level 32 falls back to LOD 16 when no _lod_3/_lod_4 exists
 			for (const auto& m : base.earlierModels)
 				h.str(m);
 			const auto swaps = textureSwaps(model, base);
@@ -971,7 +974,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		// whose source changed size still moves; the manifest step below marks such a chunk stale.)
 		if (slotIdsValid)
 			for (auto& [k, e] : old.chunks)
-				if (!buildsLevel(k.level))
+				if (!buildsLevel(k.level) && !prunesLevel(k.level))
 					for (uint32_t id : e.slots)
 						if (const AtlasKey* key = objectAtlas.keyOf(id))
 							used.insert(*key);
@@ -1070,14 +1073,16 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			++ls.removed;
 	}
 	for (auto& [k, e] : old.chunks)
-		if (!now.chunks.contains(k) && buildsLevel(k.level)) {
+		if (!now.chunks.contains(k) && (buildsLevel(k.level) || prunesLevel(k.level))) {
 			std::error_code ec;
-			if (fs::remove(chunkFile(k), ec))
+			if (fs::remove(chunkFile(k), ec)) {
+				clearInputsMark();
 				++stats.levels[k.level].removed;
+			}
 			if (k.level == 4)
 				removeStandInModels(in.out, world->editorId, k.x, k.y);
 		}
-	// Levels not built in this run keep their manifest lines. A line whose atlas slots did not live
+	// Levels not built (and not pruned) in this run keep their manifest lines. A line whose atlas slots did not live
 	// through this run (atlas reset, slot moved, freed by an older run), or whose billboards point into
 	// a tree atlas this run repacked, loses its hash, so the next build of its level redoes it; until
 	// then its file shows whatever took those slots or places. The reset
@@ -1085,7 +1090,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	// pass slotsLive next time.
 	size_t stale = 0;  // this run's and earlier runs' (hash already 0)
 	for (auto& [k, e] : old.chunks)
-		if (!buildsLevel(k.level)) {
+		if (!buildsLevel(k.level) && !prunesLevel(k.level)) {
 			ManifestEntry& kept = now.chunks[k] = e;
 			if (!slotsLive(e) || (atlas && e.trees && old.atlas != atlasHash))
 				kept.hash = 0;

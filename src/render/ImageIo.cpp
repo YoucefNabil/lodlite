@@ -169,7 +169,7 @@ std::optional<Image> loadDds(const std::vector<uint8_t>& bytes, uint32_t atLeast
 		if (FAILED(Decompress(*top, DXGI_FORMAT_R8G8B8A8_UNORM, rgba)))
 			return std::nullopt;
 	} else if (meta.format != DXGI_FORMAT_R8G8B8A8_UNORM) {
-		if (FAILED(Convert(*top, DXGI_FORMAT_R8G8B8A8_UNORM, TEX_FILTER_DEFAULT, TEX_THRESHOLD_DEFAULT, rgba)))
+		if (FAILED(Convert(*top, DXGI_FORMAT_R8G8B8A8_UNORM, TEX_FILTER_DEFAULT | TEX_FILTER_FORCE_NON_WIC, TEX_THRESHOLD_DEFAULT, rgba)))
 			return std::nullopt;
 	} else if (FAILED(rgba.InitializeFromImage(*top)))
 		return std::nullopt;
@@ -199,7 +199,10 @@ std::optional<LinearImage> loadDdsLinear(const std::vector<uint8_t>& bytes, uint
 	if (IsCompressed(meta.format)) {
 		if (FAILED(Decompress(*top, kFloat, rgba)))
 			return std::nullopt;
-	} else if (FAILED(Convert(*top, kFloat, TEX_FILTER_DEFAULT, TEX_THRESHOLD_DEFAULT, rgba)))
+	} else if (meta.format != kFloat) {
+		if (FAILED(Convert(*top, kFloat, TEX_FILTER_DEFAULT | TEX_FILTER_FORCE_NON_WIC, TEX_THRESHOLD_DEFAULT, rgba)))
+			return std::nullopt;
+	} else if (FAILED(rgba.InitializeFromImage(*top)))
 		return std::nullopt;
 	const bool encoded = color && !IsSRGB(meta.format);  // sRGB values in a plain format
 	const DirectX::Image* r = rgba.GetImage(0, 0, 0);

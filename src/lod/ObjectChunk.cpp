@@ -602,7 +602,14 @@ std::optional<LodModelChoice> refLodModel(const world::BaseObject& base, float s
 	const vfs::AssetSource& assets, MeshCache& meshes, const AutoLodConfig* autoLod, std::span<const TextureSwap> swaps)
 {
 	const int li = lodLevelIndex(level);
+	int effLi = li;
 	auto candidates = chooseLodModelCandidates(base, li, lodModels, assets);
+	// Level 32 (3D World Map / uLockedObjectMapLOD=32): most vanilla and modded STAT records stop
+	// at MNAM[2] / _lod_2, so fall back to LOD 16 models (matching DynDOLOD Level32).
+	if (candidates.empty() && li == 3) {
+		effLi = 2;
+		candidates = chooseLodModelCandidates(base, 2, lodModels, assets);
+	}
 	if (candidates.empty()) {
 		// Only objects no mod gives any LOD model: a set that stops at a level was cut there on purpose.
 		if (autoLod && autoLod->enabled && autoLodCandidate(base)) {
@@ -615,7 +622,7 @@ std::optional<LodModelChoice> refLodModel(const world::BaseObject& base, float s
 	}
 
 	auto pickClean = [&](int targetLi, std::optional<LodModelChoice>* bestPartial, MeshCache::TextureHealth* bestPartialHealth) -> std::optional<LodModelChoice> {
-		auto cands = targetLi == li ? candidates : chooseLodModelCandidates(base, targetLi, lodModels, assets);
+		auto cands = targetLi == effLi ? candidates : chooseLodModelCandidates(base, targetLi, lodModels, assets);
 		for (auto& cand : cands) {
 			if (!meshes.get(cand.path))
 				continue;
@@ -636,8 +643,8 @@ std::optional<LodModelChoice> refLodModel(const world::BaseObject& base, float s
 
 	std::optional<LodModelChoice> bestPartial;
 	MeshCache::TextureHealth bestPartialHealth;
-	if (auto clean = pickClean(li, &bestPartial, &bestPartialHealth)) {
-		if (li > 0 && meshes.size(clean->path) * scale >= kSkylineSize)
+	if (auto clean = pickClean(effLi, &bestPartial, &bestPartialHealth)) {
+		if (li > 0 && li < 3 && meshes.size(clean->path) * scale >= kSkylineSize)
 			if (auto finer = pickClean(li - 1, nullptr, nullptr))
 				return finer;
 		return clean;
@@ -906,6 +913,8 @@ std::optional<RefOutcome> classifyRef(const ChunkRequest& req, const ChunkRef& c
 	if (b == req.model->bases.end() || !objectLodCandidate(b->second.kind))
 		return std::nullopt;
 	const auto& base = b->second;
+	if (req.level >= 32 && base.kind == world::BaseKind::Tree)
+		return std::nullopt;  // Level 32 (3D world map) is objects-only (matches DynDOLOD Level32)
 	// Large refs of a merged child world (its RNAM) are large only inside that world: from
 	// the parent they are never loaded as full models, so -LargeRef LOD (hidden near the
 	// player in favour of the loaded model) would leave a hole. Only LOD4 carries per-cell
