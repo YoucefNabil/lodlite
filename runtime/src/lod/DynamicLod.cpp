@@ -2,6 +2,7 @@
 
 #include "engine/Frame.h"
 #include "lod/CloneLoader.h"
+#include "util/Profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -346,17 +347,32 @@ namespace lodlite::lod
 				const bool want = ShouldDrawNow(e, lastNight_);
 				a_res.node->SetAppCulled(!want);
 				if (anim) {
+					prof::Scope animScope(prof::Bucket::kAnimStart);
 					const bool isWaterfall = lowerAscii(e.model).find("waterfall") != std::string::npos;
 					sequencesActivated_ += StartCloneAnimations(a_res.node.get(), isWaterfall);
+					if (prof::Enabled())
+						prof::NoteSlowest("dynAnimStart", a_model, animScope.ElapsedMs());
 				}
-				parentRoot->AttachChild(a_res.node.get(), true);
-				RE::NiUpdateData update{};
-				if (anim) {
-					update.time = animTime_;
-					update.flags.set(RE::NiUpdateData::Flag::kDirty);
+				{
+					prof::Scope attScope(prof::Bucket::kAttach);
+					parentRoot->AttachChild(a_res.node.get(), true);
+					RE::NiUpdateData update{};
+					if (anim) {
+						update.time = animTime_;
+						update.flags.set(RE::NiUpdateData::Flag::kDirty);
+					}
+					a_res.node->UpdateDownwardPass(update, 0);
+					if (prof::Enabled())
+						prof::NoteSlowest("dynAttach", a_model, attScope.ElapsedMs());
 				}
-				a_res.node->UpdateDownwardPass(update, 0);
-				RegisterWaterShapes(*a_res.node, e.base, currentWorld_);
+				{
+					prof::Scope waterScope(prof::Bucket::kWaterReg, 0);
+					if (RegisterWaterShapes(*a_res.node, e.base, currentWorld_) > 0) {
+						waterScope.SetCount(1);
+						if (prof::Enabled())
+							prof::NoteSlowest("dynWater", a_model, waterScope.ElapsedMs());
+					}
+				}
 				it->second.node = std::move(a_res.node);
 				it->second.animated = anim;
 				++loadedTotal_;
@@ -397,14 +413,19 @@ namespace lodlite::lod
 				const float dt = timer ? timer->delta : 0.0f;
 				if (dt <= 0.0f || dt >= 0.25f)
 					return;
+				prof::Scope animScope(prof::Bucket::kDynAnim, 0);
 				animTime_ += dt;
 				RE::NiUpdateData upd{};
 				upd.time = animTime_;
 				upd.flags.set(RE::NiUpdateData::Flag::kDirty);
+				std::uint32_t updated = 0;
 				for (auto& [id, act] : active_) {
-					if (act.animated && act.node && !act.node->GetAppCulled())
+					if (act.animated && act.node && !act.node->GetAppCulled()) {
 						act.node->UpdateDownwardPass(upd, 0);
+						++updated;
+					}
 				}
+				animScope.SetCount(updated);
 			}
 
 			void Tick()
@@ -433,6 +454,7 @@ namespace lodlite::lod
 				if (!forced && (now - lastEval_) < kEvalEvery)
 					return;
 				lastEval_ = now;
+				prof::Scope evalScope(prof::Bucket::kDynEval);
 
 				if (!EnsureRoots())
 					return;

@@ -9,6 +9,7 @@
 #include "lod/MidRing.h"
 #include "lod/Occlusion.h"
 #include "lod/StandIns.h"
+#include "util/Profile.h"
 
 #include <cctype>
 #include <fstream>
@@ -59,6 +60,52 @@ namespace
 		}
 		return a_default;
 	}
+
+	double readIniDouble(std::string_view a_section, std::string_view a_key, double a_default)
+	{
+		std::ifstream in("Data\\SKSE\\Plugins\\lodlite.ini");
+		if (!in)
+			return a_default;
+		auto trim = [](std::string_view s) {
+			while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+				s.remove_prefix(1);
+			while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+				s.remove_suffix(1);
+			return s;
+		};
+		auto lower = [](std::string_view s) {
+			std::string r(s);
+			for (char& c : r)
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			return r;
+		};
+		const std::string wantSec = lower(a_section), wantKey = lower(a_key);
+		std::string section, line;
+		while (std::getline(in, line)) {
+			if (const auto semi = line.find(';'); semi != std::string::npos)
+				line.resize(semi);
+			if (const auto hash = line.find('#'); hash != std::string::npos)
+				line.resize(hash);
+			const std::string_view t = trim(line);
+			if (t.empty())
+				continue;
+			if (t.front() == '[' && t.back() == ']') {
+				section = lower(trim(t.substr(1, t.size() - 2)));
+				continue;
+			}
+			const auto eq = t.find('=');
+			if (eq == std::string_view::npos || section != wantSec)
+				continue;
+			if (lower(trim(t.substr(0, eq))) == wantKey) {
+				try {
+					return std::stod(std::string(trim(t.substr(eq + 1))));
+				} catch (...) {
+					return a_default;
+				}
+			}
+		}
+		return a_default;
+	}
 }
 
 SKSEPluginInfo(
@@ -71,6 +118,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	SKSE::Init(a_skse);
 	SKSE::AllocTrampoline(512);
 	logger::info("lodlite {} loaded (Skyrim {})", LODLITE_VERSION, REL::Module::get().version().string());
+	lodlite::prof::Init(
+		readIniBool("Debug", "bProfileStutters", false),
+		readIniDouble("Debug", "fSpikeThresholdMs", 25.0));
 	const bool midRingEnabled = readIniBool("MidRing", "bEnabled", true);
 	const bool occlusionEnabled = readIniBool("Occlusion", "bEnabled", true);
 	static bool s_standInsEnabled = true;

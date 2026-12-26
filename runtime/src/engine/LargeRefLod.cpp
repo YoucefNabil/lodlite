@@ -2,6 +2,7 @@
 
 #include "engine/CallHook.h"
 #include "engine/TerrainLod.h"
+#include "util/Profile.h"
 
 namespace lodlite::engine {
 
@@ -125,6 +126,7 @@ namespace {
 		if (now - st.lastCheckMs < kCheckMs)
 			return;
 		st.lastCheckMs = now;
+		prof::Scope profScope(prof::Bucket::kRefresh, 0);
 		auto* world = TerrainWorld(a_manager);
 		if (!world)
 			return;
@@ -161,6 +163,7 @@ namespace {
 		// Only cells whose node was updated count as handled; the others (block still loading, or no
 		// level-4 node there) are tried again next check, a quadtree walk each.
 		const auto reached = RefreshCellSegments(a_manager, due);
+		profScope.SetCount(static_cast<std::uint32_t>(due.size()));
 		for (std::size_t i = 0; i < due.size(); ++i)
 			if (reached[i])
 				refreshed.emplace(due[i], HandledCell{ dueHideAt[i], reached[i] });

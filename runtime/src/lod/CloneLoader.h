@@ -44,6 +44,7 @@ namespace lodlite::lod
 		const RE::TESBoundObject* base = nullptr;            // for MODS texture swaps and STAT MATO
 		bool applyTextureSwaps = true;
 		bool applyDirectionalMaterial = true;
+		bool priority = false;                               // jump to front of loader/delivery queues (active-cell stand-ins)
 		// Optional quick liveness check run on the loader thread before touching BSModelDB,
 		// so jobs for cells/worlds that already left are skipped without disk I/O.
 		std::function<bool()> isLive;
