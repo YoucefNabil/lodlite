@@ -1,7 +1,7 @@
 """lodlite regression harness.
 
-Builds every world into out\regress\world (incremental: the folder is reused, so incremental
-runs are tested too), times a no-change run, cold-builds a scratch copy (out\regress\det) and
+Builds every world into out\regress\\world (incremental: the folder is reused, so incremental
+runs are tested too), times a no-change run, cold-builds a scratch copy (out\regress\\det) and
 checks it matches byte for byte, then measures the output and compares it with a stored baseline:
 
   object chunks per world and level (files, bytes, shapes, vertices, triangles: lodlite_cli outstats)
@@ -13,7 +13,7 @@ checks it matches byte for byte, then measures the output and compares it with a
 Usage:
   set LODLITE_INSTANCE=<MO2 instance> & set LODLITE_PROFILE=<profile>
   python -I tools\regress.py [--skip-cold] [--skip-audit] [--accept [--accept-partial]] [--note TEXT]
-Results go to reports\regress\last.json (baseline: reports\regress\baseline.json). Exit 1 when a
+Results go to reports\regress\\last.json (baseline: reports\regress\baseline.json). Exit 1 when a
 number is worse than the baseline beyond its tolerance; --accept stores this run as the baseline.
 """
 import argparse
@@ -73,7 +73,7 @@ def cpu_seconds(pid):
 
 
 def run(args, log_name, timeout):
-    """Runs the CLI with output to logs\<log_name>.log; kills it when it stalls or times out."""
+    r"""Runs the CLI with output to logs\<log_name>.log; kills it when it stalls or times out."""
     LOGS.mkdir(parents=True, exist_ok=True)
     log = LOGS / f"{log_name}.log"
     t0 = time.monotonic()
