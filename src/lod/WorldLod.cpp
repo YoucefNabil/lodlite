@@ -1067,7 +1067,8 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 	};
 	const esp::FormKeys& keys = model.formKeys;
 	// everyPbrModel: as earlier versions hashed it with PGLite active, which added every full model
-	// whether PGLite changed it or not; chunks built then are kept (below).
+	// whether PGLite changed it or not; chunks built then are kept (below), also when PGLite is gone
+	// since and had changed none of their models.
 	auto chunkHash = [&](const Job& j, bool everyPbrModel = false) {
 		const int levelIdx = lodLevelIndex(j.key.level);
 		Fnv h;
@@ -1102,7 +1103,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 					addClipCells(clipCells, *in.terrain, r->pos, meshes.reach(c->path) * r->scale);
 				if (!base.model.empty()) {  // its textures and vertex colours dress the LOD model
 					h.add(stampOf(meshesPath(base.model)));
-					if (in.pbr)  // and PGLite's configs change those textures without touching the file
+					if (in.pbr || everyPbrModel)  // and PGLite's configs change those textures without touching the file
 						if (const uint64_t k = everyPbrModel ? materials.fullModelKey(base.model) : materials.pbrModelKey(base.model))
 							h.add(k);
 					if (!base.alternates.empty())  // and so do its alternate textures (none: hash as before)
@@ -1186,7 +1187,7 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			j.result.hash = chunkHash(j);
 			std::error_code ec;
 			const auto o = old.chunks.find(j.key);
-			const bool same = o != old.chunks.end() && (o->second.hash == j.result.hash || (in.pbr && o->second.hash == chunkHash(j, true))) &&
+			const bool same = o != old.chunks.end() && (o->second.hash == j.result.hash || o->second.hash == chunkHash(j, true)) &&
 				(o->second.empty || fs::exists(chunkFile(j.key), ec)) && slotsLive(o->second);
 			if (same) {
 				const uint64_t hash = j.result.hash;
