@@ -1118,7 +1118,6 @@ BakedLodTextureStats writeBakedLodTextures(const std::set<std::string>& wanted, 
 	index.ensureBuilt(model, lodModels, rawAssets, threads);
 
 	const std::array<uint8_t, 256> pbrLut = pbrLodLut(tone);
-	const uint64_t pbrKey = pbr ? pbr->key() : uint64_t{0};
 
 	std::mutex fullKeyMutex;
 	std::map<std::tuple<std::string, uint64_t, bool>, uint64_t> fullKeyCache;
@@ -1131,6 +1130,8 @@ BakedLodTextureStats writeBakedLodTextures(const std::set<std::string>& wanted, 
 		}
 		Fnv h;
 		h.str(pair.fullModel).add(srcAssets.stamp(pair.fullModel)).add(pair.swapsHash);
+		if (const uint64_t k = pbr ? pbr->outcomeKey(pair.fullModel) : 0)
+			h.add(k);
 		if (auto full = loadPreparedFull(pair.fullModel, pair.swaps, srcAssets, pbr)) {
 			for (const auto& m : *full) {
 				const std::string d = texturesPath(m.material.textures[0]);
@@ -1198,7 +1199,7 @@ BakedLodTextureStats writeBakedLodTextures(const std::set<std::string>& wanted, 
 		const auto* pairs = index.pairsFor(dest);
 
 		Fnv h;
-		h.add(kBakeAlgoVersion).str(dest).add(destStamp).add(pbrKey);
+		h.add(kBakeAlgoVersion).str(dest).add(destStamp).add(uint64_t{0});  // 0: was PGLite's key; fullModelInputKey has what it changes
 		if (pairs) {
 			for (const auto& pair : *pairs)
 				h.str(pair.lodPath).add(srcAssets.stamp(pair.lodPath)).add(fullModelInputKey(pair, srcAssets, isWanted));

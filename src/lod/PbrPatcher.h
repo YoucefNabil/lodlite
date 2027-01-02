@@ -22,8 +22,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace lodlite::lod {
@@ -37,7 +39,16 @@ public:
 
 	// Identity of what apply() reads: PGLite and its settings, and every config (path, stamp,
 	// owning mod, relative priority among PBR configs). Cheap: lists the files, parses none.
+	// Changes with every PGLite update or settings write, most of which change no mesh: outcomeKey
+	// tells whether one did.
 	uint64_t key() const { return key_; }
+	// What apply() does to this mesh file: 0 when it leaves every shape as it is, otherwise a hash of
+	// the deleted shapes and of the patched ones' textures and surface. Reads the mesh once per run.
+	// Thread-safe.
+	uint64_t outcomeKey(const std::string& meshPath) const;
+	// The same for a set of mesh files (meshes read in parallel); 0 when no mesh changes, so a load
+	// order without PGLite and one where it has nothing to do compare equal. Thread-safe.
+	uint64_t outcomeKey(std::span<const std::string> meshPaths) const;
 	// Relative position of a file's winning mod against the sorted PBR config mod priorities:
 	// invariant to inserting/removing/moving unrelated non-PBR mods, changes only when this
 	// file's mod crosses above or below a PBR config mod in MO2 priority.
@@ -75,6 +86,9 @@ private:
 	uint64_t key_ = 0;
 	mutable std::once_flag loaded_;
 	mutable std::unique_ptr<Rules> rules_;
+	mutable std::mutex outcomeBatchMutex_;  // one batch at a time: worlds share most meshes
+	mutable std::mutex outcomeMutex_;
+	mutable std::unordered_map<std::string, uint64_t> outcomes_;  // outcomeKey by mesh path
 };
 
 }

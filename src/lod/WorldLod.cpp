@@ -280,9 +280,16 @@ namespace {
 	constexpr std::string_view kDepsHeaderV1 = "deps 1";
 	constexpr std::string_view kDepsHeader = "deps 2";
 
+	// PGLite's part of a world's record. state: its files, settings and mod order, cheap to take at
+	// every start. outcome: what its rules do to the meshes the world read (PbrPatcher::outcomeKey),
+	// taken only when the state differs. Both 0 without PGLite.
+	struct PbrRecord {
+		uint64_t state = 0, outcome = 0;
+	};
 	struct WorldDepsRecord {
 		std::vector<vfs::AssetDep> deps;
-		std::optional<uint64_t> pbrOrder;
+		std::optional<PbrRecord> pbr;
+		std::optional<uint64_t> pbrOrder;  // versions before PbrRecord: the mod order alone
 	};
 
 	uint64_t computePbrOrderHash(const std::vector<vfs::AssetDep>& deps, const PbrPatcher* pbr)
@@ -294,6 +301,40 @@ namespace {
 			if (d.path.starts_with("textures\\"))
 				h.str(d.path).add(pbr->textureBracket(d.path));
 		return h.h;
+	}
+
+	uint64_t pbrState(const std::vector<vfs::AssetDep>& deps, const PbrPatcher* pbr)
+	{
+		return pbr ? Fnv{}.add(pbr->key()).add(computePbrOrderHash(deps, pbr)).h : 0;
+	}
+
+	uint64_t pbrOutcome(const std::vector<vfs::AssetDep>& deps, const PbrPatcher* pbr)
+	{
+		if (!pbr)
+			return 0;
+		std::vector<std::string> meshes;
+		for (const auto& d : deps)
+			if (d.path.starts_with("meshes\\") && d.path.ends_with(".nif"))
+				meshes.push_back(d.path);
+		return pbr->outcomeKey(meshes);
+	}
+
+	std::string pbrRecordLine(const PbrRecord& r) { return std::format("Q {:016x} {:016x}\n", r.state, r.outcome); }
+
+	// Replaces PGLite's record in a world's .deps, which stays as it is otherwise.
+	void updatePbrRecord(const fs::path& out, std::string_view world, const PbrRecord& r)
+	{
+		std::string text, line;
+		{
+			std::ifstream in(pathBelow(out, depsPath(world)));
+			if (!std::getline(in, line))
+				return;
+			text = line + "\n" + pbrRecordLine(r);
+			while (std::getline(in, line))
+				if (!line.starts_with("P ") && !line.starts_with("Q "))
+					text += line + "\n";
+		}
+		replaceFile(pathBelow(out, depsPath(world)), text);
 	}
 
 	std::optional<WorldDepsRecord> readWorldLodDeps(const fs::path& out, std::string_view world)
@@ -313,6 +354,13 @@ namespace {
 				uint64_t order = 0;
 				if (s >> std::hex >> order)
 					rec.pbrOrder = order;
+				continue;
+			}
+			if (kind == 'Q') {
+				std::istringstream s(line.substr(1));
+				PbrRecord r;
+				if (s >> std::hex >> r.state >> r.outcome)
+					rec.pbr = r;
 				continue;
 			}
 			if (kind != 'S' && kind != 'C')
@@ -357,7 +405,9 @@ WorldLodKeyParts worldLodSharedKeyParts(const vfs::AssetSource& assets, const st
 	// LOD/dynamic assets; exact per-world mesh/texture dependencies are verified via lodlite\<world>.deps.
 	parts.assets = assets.lodDiscoveryFingerprint();
 	parts.texGen = choices.texGen ? choices.texGen->fingerprint() : uint64_t{0};
-	parts.pbr = Fnv{}.add(choices.pbr ? choices.pbr->key() : uint64_t{0}).add(pbrLodToneKey(detectPbrLodTone(assets))).h;
+	// PGLite itself is checked per world, by what it does to the world's meshes (PbrRecord); 0 is its
+	// place in records of earlier versions without PGLite, which stay valid.
+	parts.pbr = Fnv{}.add(uint64_t{0}).add(pbrLodToneKey(detectPbrLodTone(assets))).h;
 	parts.bos = choices.bosKey ? *choices.bosKey : bosSwapsKey(assets);
 	parts.terrain = choices.terrain ? terrainLodKey(*choices.terrain) : uint64_t{0};
 	{
@@ -499,7 +549,21 @@ std::string worldLodRebuildReason(const fs::path& out, std::string_view world, u
 	uint64_t was = 0;
 	if (!(in >> tag >> std::hex >> was) || tag != "inputs")
 		return "unreadable build record";
-	if (was != key) {
+	// Earlier versions put PGLite's files and settings into the key. A record that differs in nothing
+	// else, made with the PGLite of now, is as good as one made today.
+	bool earlierPbrKey = false;
+	if (was != key && parts && assets && check.pbr) {
+		std::ifstream record(pathBelow(out, inputsPath(world)));
+		std::string ptag;
+		uint64_t skip = 0;
+		WorldLodKeyParts old{};
+		if (record >> ptag >> std::hex >> skip >> ptag >> std::hex >> old.version >> old.plugins >> old.assets >> old.texGen >> old.pbr >> old.bos >> old.terrain >> old.options >> old.seasons && ptag == "parts" &&
+			old.pbr == Fnv{}.add(check.pbr->key()).add(pbrLodToneKey(detectPbrLodTone(*assets))).h) {
+			old.pbr = parts->pbr;
+			earlierPbrKey = worldLodInputsKey(worldLodSharedKey(old), world) == key;
+		}
+	}
+	if (was != key && !earlierPbrKey) {
 		if (parts) {
 			std::string ptag;
 			WorldLodKeyParts old{};
@@ -553,6 +617,7 @@ std::string worldLodRebuildReason(const fs::path& out, std::string_view world, u
 			}
 		}
 	}
+	std::optional<PbrRecord> newPbrRecord;  // PGLite's state changed without changing a mesh of this world
 	if (assets) {
 		const auto rec = readWorldLodDeps(out, world);
 		if (!rec)
@@ -569,10 +634,17 @@ std::string worldLodRebuildReason(const fs::path& out, std::string_view world, u
 		}
 		if (changedCount > 0)
 			return "inputs changed: assets (" + formatChangedList(changed, changedCount) + ")";
-		if (check.pbr) {
-			const uint64_t nowOrder = computePbrOrderHash(rec->deps, check.pbr);
-			if (!rec->pbrOrder || *rec->pbrOrder != nowOrder)
-				return "inputs changed: pbr mod order";
+		const uint64_t state = pbrState(rec->deps, check.pbr);
+		if (!rec->pbr || rec->pbr->state != state) {
+			const PbrRecord now{state, pbrOutcome(rec->deps, check.pbr)};
+			// A record of an earlier version: built without PGLite, or with the PGLite of now.
+			const bool same = rec->pbr ? rec->pbr->outcome == now.outcome :
+				!rec->pbrOrder ? now.outcome == 0 :
+				earlierPbrKey && *rec->pbrOrder == computePbrOrderHash(rec->deps, check.pbr);
+			if (!same)
+				return "inputs changed: pbr (PGLite gives this world's models other textures)";
+			if (rec->pbr || rec->pbrOrder || check.pbr)
+				newPbrRecord = now;
 		}
 	}
 	std::error_code ec;
@@ -627,6 +699,13 @@ std::string worldLodRebuildReason(const fs::path& out, std::string_view world, u
 	for (SeasonId s : kAllSeasons)
 		if (!std::ranges::contains(builtSeasons, s) && !terrainLodPresent(out, world, s))
 			return std::format("missing terrain LOD files ({})", seasonSuffix(s));
+	// Up to date: keep what was learned, so the next start does not read the meshes again.
+	if (newPbrRecord)
+		updatePbrRecord(out, world, *newPbrRecord);
+	if (earlierPbrKey) {
+		in.close();  // the file written next
+		markWorldLodCurrent(out, world, key, parts, &builtSeasons);
+	}
 	return {};
 }
 
@@ -703,7 +782,7 @@ void writeWorldLodDeps(const fs::path& out, std::string_view world, const std::v
 			sorted.push_back(d);
 	std::string text = std::format("{}\n", kDepsHeader);
 	if (pbr)
-		std::format_to(std::back_inserter(text), "P {:016x}\n", computePbrOrderHash(sorted, pbr));
+		text += pbrRecordLine({pbrState(sorted, pbr), pbrOutcome(sorted, pbr)});
 	for (const auto& d : sorted)
 		std::format_to(std::back_inserter(text), "{} {:016x} {}\n", d.copies ? 'C' : 'S', d.stamp, d.path);
 	replaceFile(pathBelow(out, depsPath(world)), text);
@@ -987,7 +1066,9 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 		return opaqueTilingKeys.try_emplace(key, k).first->second;
 	};
 	const esp::FormKeys& keys = model.formKeys;
-	auto chunkHash = [&](const Job& j) {
+	// everyPbrModel: as earlier versions hashed it with PGLite active, which added every full model
+	// whether PGLite changed it or not; chunks built then are kept (below).
+	auto chunkHash = [&](const Job& j, bool everyPbrModel = false) {
 		const int levelIdx = lodLevelIndex(j.key.level);
 		Fnv h;
 		h.add(kBuildVersion).add(j.key).add(cfg.rotation.order).add(cfg.rotation.sign).add(cfg.treeRules.minHeight);
@@ -1022,7 +1103,8 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 				if (!base.model.empty()) {  // its textures and vertex colours dress the LOD model
 					h.add(stampOf(meshesPath(base.model)));
 					if (in.pbr)  // and PGLite's configs change those textures without touching the file
-						h.add(materials.fullModelKey(base.model));
+						if (const uint64_t k = everyPbrModel ? materials.fullModelKey(base.model) : materials.pbrModelKey(base.model))
+							h.add(k);
 					if (!base.alternates.empty())  // and so do its alternate textures (none: hash as before)
 						h.add(materials.swapsKey(base.model, swaps));
 				}
@@ -1104,10 +1186,12 @@ WorldLodStats buildWorldLod(const WorldLodInputs& in, const WorldLodConfig& cfg,
 			j.result.hash = chunkHash(j);
 			std::error_code ec;
 			const auto o = old.chunks.find(j.key);
-			const bool same = o != old.chunks.end() && o->second.hash == j.result.hash && (o->second.empty || fs::exists(chunkFile(j.key), ec)) &&
-				slotsLive(o->second);
+			const bool same = o != old.chunks.end() && (o->second.hash == j.result.hash || (in.pbr && o->second.hash == chunkHash(j, true))) &&
+				(o->second.empty || fs::exists(chunkFile(j.key), ec)) && slotsLive(o->second);
 			if (same) {
+				const uint64_t hash = j.result.hash;
 				j.result = o->second;
+				j.result.hash = hash;
 				return;
 			}
 			// Seasonal fast path: if this chunk's hash is identical to Default's built chunk (and
