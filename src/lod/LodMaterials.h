@@ -136,6 +136,9 @@ public:
 	// after PGLite's rules (they change with configs the model file does not show). Thread-safe;
 	// reads and keeps the model.
 	uint64_t fullModelKey(const std::string& fullModel);
+	// fullModelKey when PGLite's rules change any of that, 0 when they leave the model as its file
+	// has it. Chunk input hashes add it, so PGLite rebuilds only chunks whose models it changes.
+	uint64_t pbrModelKey(const std::string& fullModel);
 
 	// PBR albedo textures dressed shapes use (source paths); their LOD copies must exist. Only those
 	// whose LOD texture path is in lodTextures (ChunkPlan::textures: a shape dressed and then left
@@ -175,6 +178,7 @@ private:
 	bool bakeLodTextures_ = true;
 	mutable std::mutex mutex_;
 	std::map<std::string, std::optional<std::vector<FullShape>>> full_;  // node-based: entries never move
+	std::set<std::string> pbrChanged_;  // keys of full_ whose shapes differ from the file's through PGLite's rules
 	std::set<std::string> pbr_;
 	std::set<TexGenTexture> texGenUsed_;
 	std::set<std::string> bakedUsed_;

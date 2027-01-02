@@ -2,6 +2,7 @@
 #include "util/Text.h"
 
 #include "util/Hash.h"
+#include "util/Parallel.h"
 
 #include <nlohmann/json.hpp>
 
@@ -527,6 +528,56 @@ bool PbrPatcher::apply(std::vector<nif::Mesh>& meshes, std::string_view meshPath
 		return res == Result::Deleted;
 	});
 	return changed;
+}
+
+uint64_t PbrPatcher::outcomeKey(const std::string& meshPath) const
+{
+	if (!patchable(meshPath))
+		return 0;
+	{
+		std::lock_guard lock(outcomeMutex_);
+		if (const auto it = outcomes_.find(meshPath); it != outcomes_.end())
+			return it->second;
+	}
+	Fnv h;
+	bool changed = false;
+	const auto bytes = assets_.read(meshPath);
+	if (const auto meshes = bytes ? nif::readMeshes(*bytes) : std::nullopt) {
+		for (size_t i = 0; i < meshes->size(); ++i) {
+			const nif::Material& m = (*meshes)[i].material;
+			auto slots = m.textures;
+			nif::Material::Pbr surface = m.pbr;
+			const Result res = apply(slots, m.shader == nif::Material::Shader::Lighting, meshPath, &surface);
+			if (res == Result::Unchanged)
+				continue;
+			changed = true;
+			h.add(uint64_t{i}).add(static_cast<int>(res));
+			if (res == Result::Deleted)
+				continue;
+			for (const auto& s : slots)
+				h.str(s);
+			h.add(surface.roughnessScale).add(surface.specularLevel).add(surface.subsurface).add(surface.subsurfaceOpacity);
+			for (float c : surface.subsurfaceColor)
+				h.add(c);
+		}
+	}
+	std::lock_guard lock(outcomeMutex_);
+	return outcomes_.try_emplace(meshPath, changed ? h.h : uint64_t{0}).first->second;
+}
+
+uint64_t PbrPatcher::outcomeKey(std::span<const std::string> meshPaths) const
+{
+	std::lock_guard batch(outcomeBatchMutex_);
+	std::vector<uint64_t> keys(meshPaths.size());
+	parallelFor(meshPaths.size(), threadCount(), [&](size_t i) { keys[i] = outcomeKey(meshPaths[i]); });
+	Fnv h;
+	bool changed = false;
+	for (size_t i = 0; i < keys.size(); ++i)
+		if (keys[i]) {
+			changed = true;
+			h.str(meshPaths[i]).add(keys[i]);
+		}
+	return changed ? h.h : 0;
 }
 
 }

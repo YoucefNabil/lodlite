@@ -132,27 +132,47 @@ std::string opaqueTilingLodTexturePath(const std::string& srcTexture)
 	return std::string(kLodliteTextures) + "tiling\\opaque\\" + p;
 }
 
+namespace {
+	std::string fullModelPath(const std::string& fullModel)
+	{
+		std::string key = lower(vfs::normalizePath(fullModel));
+		if (!key.starts_with("meshes\\"))
+			key = "meshes\\" + key;
+		return key;
+	}
+}
+
 const std::vector<FullModelMaterials::FullShape>* FullModelMaterials::shapesOf(const std::string& fullModel)
 {
-	std::string key = lower(vfs::normalizePath(fullModel));
-	if (!key.starts_with("meshes\\"))
-		key = "meshes\\" + key;
+	const std::string key = fullModelPath(fullModel);
 	{
 		std::lock_guard lock(mutex_);
 		if (auto it = full_.find(key); it != full_.end())
 			return it->second ? &*it->second : nullptr;
 	}
 	std::optional<std::vector<FullShape>> shapes;
+	bool pbrChanged = false;
 	if (auto bytes = assets_.read(key))
 		if (auto meshes = nif::readMeshes(*bytes)) {
-			if (pbrPatcher_)
-				pbrPatcher_->apply(*meshes, key, &assets_);
+			if (pbrPatcher_) {
+				auto looks = [&] {  // what FullShape takes that the rules can change
+					Fnv h;
+					for (auto& m : *meshes)
+						if (isSolidShape(m))
+							h.str(m.name).str(texturesPath(m.material.textures[0])).str(texturesPath(m.material.textures[1]));
+					return h.h;
+				};
+				const uint64_t before = looks();
+				pbrChanged = pbrPatcher_->apply(*meshes, key, &assets_) && looks() != before;
+			}
 			shapes.emplace();
 			for (auto& m : *meshes)
 				if (isSolidShape(m))
 					shapes->push_back({m.name, m.material.textures[0], m.material.textures[1], coloredRgb(m)});
 		}
 	std::lock_guard lock(mutex_);
+	if (pbrChanged)
+		pbrChanged_.insert(key);
 	auto it = full_.try_emplace(key, std::move(shapes)).first;
 	return it->second ? &*it->second : nullptr;
 }
@@ -384,6 +404,17 @@ uint64_t FullModelMaterials::fullModelKey(const std::string& fullModel)
 	else
 		h.add(uint64_t{0});
 	return h.h;
+}
+
+uint64_t FullModelMaterials::pbrModelKey(const std::string& fullModel)
+{
+	shapesOf(fullModel);
+	{
+		std::lock_guard lock(mutex_);
+		if (!pbrChanged_.contains(fullModelPath(fullModel)))
+			return 0;
+	}
+	return fullModelKey(fullModel);
 }
 
 std::set<std::string> FullModelMaterials::pbrSources(const std::set<std::string>* lodTextures) const
